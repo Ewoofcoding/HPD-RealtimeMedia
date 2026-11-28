@@ -1,0 +1,152 @@
+import { existsSync } from 'node:fs'
+import { fileURLToPath } from 'node:url'
+import { defineConfig } from 'vitepress'
+
+const root = fileURLToPath(new URL('..', import.meta.url))
+
+// The site's structure. Only pages that exist are listed, so the sidebar grows as pages are written.
+const plan = [
+  ['Start Here', [
+    ['Getting Started', 'getting-started/index'],
+    ['Answer A Browser Call', 'getting-started/answer-a-browser-call'],
+    ['Call From The Browser', 'getting-started/call-from-the-browser'],
+    ['Work With Audio', 'getting-started/work-with-audio'],
+    ['Troubleshooting', 'getting-started/troubleshooting']
+  ]],
+  ['Concepts', [
+    ['How A Call Works', 'concepts/how-a-call-works'],
+    ['Signaling', 'concepts/signaling'],
+    ['Connecting', 'concepts/connecting'],
+    ['Securing', 'concepts/securing'],
+    ['Realtime Networking', 'concepts/realtime-networking'],
+    ['Audio Frames', 'concepts/audio-frames'],
+    ['Glossary', 'concepts/glossary']
+  ]],
+  ['Calls', [
+    ['Call Options', 'guides/call-options'],
+    ['Place A Call', 'guides/place-a-call'],
+    ['Restart And Recovery', 'guides/restart-and-recovery'],
+    ['Failures And Errors', 'guides/failures-and-errors'],
+    ['Multiple Endpoints', 'guides/multiple-endpoints']
+  ]],
+  ['Networks And Deployment', [
+    ['Network Scenarios', 'guides/network-scenarios'],
+    ['Firewalls And Ports', 'guides/firewalls-and-ports'],
+    ['TURN And Relay', 'guides/turn-and-relay'],
+    ['Containers', 'guides/containers'],
+    ['Native AOT', 'guides/native-aot']
+  ]],
+  ['Media', [
+    ['Codecs', 'guides/codecs'],
+    ['Call Quality', 'guides/call-quality'],
+    ['Allocation-Free Audio', 'guides/allocation-free-audio']
+  ]],
+  ['Hosting', [
+    ['ASP.NET Core', 'guides/aspnet-core'],
+    ['Other Web Frameworks', 'guides/other-web-frameworks'],
+    ['Debugging A Call', 'guides/debugging-a-call']
+  ]],
+  ['Clients', [
+    ['Clients', 'clients/index'],
+    ['TypeScript Client', 'clients/typescript/index'],
+    ['Pipecat Clients', 'clients/pipecat'],
+    ['Generate A Client', 'clients/generate-a-client']
+  ]],
+  ['Building Blocks', [
+    ['Media Session', 'guides/media-session'],
+    ['ICE Agent', 'guides/ice-agent'],
+    ['SDP Negotiation', 'guides/sdp-negotiation'],
+    ['SRTP', 'guides/srtp'],
+    ['RTP And RTCP', 'guides/rtp-and-rtcp']
+  ]],
+  ['Development', [['Development', 'development/index']]],
+  ['Reference', [
+    ['Packages', 'reference/index'],
+    ['WebRtcAudioCall', 'reference/webrtc-audio-call'],
+    ['WebRtcAudioCallEndpoint', 'reference/webrtc-audio-call-endpoint'],
+    ['Failure Reasons', 'reference/failure-reasons'],
+    ['Signaling API', 'reference/signaling-api'],
+    ['TypeScript Client API', 'reference/typescript-client-api'],
+    ['Standards', 'reference/standards'],
+    ['Native libopus', 'reference/native-libopus'],
+    ['Compatibility', 'reference/compatibility']
+  ]]
+]
+
+const sidebar = plan
+  .map(([text, pages]) => ({
+    text,
+    collapsed: false,
+    items: pages
+      .filter(([, page]) => existsSync(`${root}${page}.md`))
+      .map(([label, page]) => ({ text: label, link: '/' + page.replace(/(^|\/)index$/, '$1') }))
+  }))
+  .filter(group => group.items.length > 0)
+
+const repositoryName = process.env.GITHUB_REPOSITORY?.split('/')[1]
+const base = process.env.GITHUB_ACTIONS && repositoryName ? `/${repositoryName}/` : '/'
+
+export default defineConfig({
+  title: 'HPD-RealtimeMedia',
+  description: 'WebRTC audio calls for .NET, with no native WebRTC stack and no media server',
+  base,
+  srcDir: '.',
+  srcExclude: ['vendor/**', 'README.md', 'WRITING_GUIDE.md', 'EXAMPLES_GUIDE.md'],
+  outDir: './.site-dist',
+  cacheDir: './.site-cache',
+  cleanUrls: true,
+  lastUpdated: true,
+  appearance: 'dark',
+
+  themeConfig: {
+    logo: { light: '/logo.svg', dark: '/logo-dark.svg', alt: 'HPD-RealtimeMedia' },
+
+    sidebar,
+
+    nav: [
+      { text: 'Start', link: '/getting-started/' },
+      { text: 'Concepts', link: '/concepts/how-a-call-works' },
+      { text: 'Guides', link: '/guides/codecs' },
+      { text: 'Clients', link: '/clients/' },
+      { text: 'Reference', link: '/reference/' }
+    ],
+
+    outline: {
+      level: [2, 3],
+      label: 'On this page'
+    },
+
+    search: {
+      provider: 'local'
+    },
+
+    socialLinks: [
+      { icon: 'github', link: 'https://github.com/HPD-AI/hpd-ai-framework' }
+    ],
+
+    footer: {
+      message: 'WebRTC audio for .NET applications.',
+      copyright: 'Copyright © 2026 HPD AI'
+    },
+
+    editLink: {
+      pattern: 'https://github.com/HPD-AI/HPD-RealtimeMedia/edit/main/:path',
+      text: 'Edit this page'
+    }
+  },
+
+  markdown: {
+    theme: {
+      light: 'github-light',
+      dark: 'github-dark'
+    },
+    lineNumbers: true
+  },
+
+  head: [
+    ['link', { rel: 'icon', href: `${base}favicon.svg`, type: 'image/svg+xml' }],
+    ['meta', { name: 'theme-color', content: '#e5484d' }],
+    ['meta', { property: 'og:title', content: 'HPD-RealtimeMedia' }],
+    ['meta', { property: 'og:description', content: 'WebRTC audio calls for .NET, with no native WebRTC stack and no media server' }]
+  ]
+})

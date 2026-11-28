@@ -1,0 +1,106 @@
+# Compatibility
+
+What HPD-RealtimeMedia has been verified against: browsers, TURN servers, .NET versions, operating systems, Native AOT targets, and the bundled libopus. This page is for developers deciding whether their platform is covered. Anything not listed here is not verified.
+
+| Area | Verified | Not verified |
+| --- | --- | --- |
+| Browsers | Chrome | Firefox, Safari, Edge, mobile browsers |
+| TURN servers | coturn; the test suite's TURN server | Any other TURN server |
+| .NET | `net10.0`, `net11.0` | Earlier versions; the packages do not target them |
+| Operating systems | macOS arm64; Linux arm64 for some tests | macOS x64, Linux x64, Windows |
+| Native AOT | `osx-arm64`; `linux-arm64` for earlier layers only | `osx-x64`, `linux-x64`, `win-x64` |
+| Bundled libopus | Loaded on `osx-arm64` | Loading on the other four runtime identifiers |
+
+The browser runs were manual; there is no automated browser test.
+
+## Browsers
+
+Chrome was run against a server on the same Mac, with the Chrome 156 engine, both through `@hpd/realtime-media-client` with `MapWebRtcAudioCalls` and through a page that drives a plain `RTCPeerConnection`. Chrome hides its own host candidates behind mDNS names, so the server reached it by learning its address from the connectivity checks.
+
+| Scenario | Result |
+| --- | --- |
+| Browser offers, server answers | Audio both ways, 0 packets lost |
+| Server offers, browser answers | Chrome answered `active`, so the server was the DTLS server; 0 lost |
+| ICE restart with the same `pc_id`, by `restart()` in the client and `pc.restartIce()` on the plain page | New credentials and candidate pair; the server followed; 0 lost |
+| SRTP `AES_CM_128_HMAC_SHA1_80` | Works; Chrome chose it when Chrome offered |
+| SRTP `AEAD_AES_128_GCM` | Works, including across an ICE restart |
+| Opus with the bundled libopus 1.5.2 | 48 kHz audio both ways |
+| RTCP | Round-trip time on both sides; Chrome built `remote-inbound-rtp` from the server's reports |
+| Trickled candidates through the client | `PATCH` answered 204 |
+| Refusals through the client | `unknown_call` (404) and `offer_rejected` (400) raised as `RealtimeMediaError` |
+
+Not verified in Chrome:
+
+- A call through a TURN relay, in either direction.
+- Automatic recovery after a real network failure. Restart ran by an explicit `restart()`.
+- Replacing a lost call with `restart_pc`. It was tested only against a fake peer connection and server.
+- PCMU and PCMA. Their 8 kHz mono frame format is confirmed from the code and loopback tests between two servers, not in Chrome.
+
+No other browser has been run against HPD-RealtimeMedia.
+
+## TURN Servers
+
+The server's TURN client speaks UDP with long-term credentials. TURN over TCP or TLS, `turns:` URLs, and Send and Data indications are not supported.
+
+| Server | Where it ran | What passed |
+| --- | --- | --- |
+| coturn (`coturn/coturn:latest`) | A Docker network on Linux arm64, with every peer inside it | Allocate, refresh, CreatePermission, ChannelBind, ChannelData both ways (coturn sends it unpadded), the stale-nonce retry, a refused wrong password, a DTLS-SRTP PCMU call through a relay, and a relay-only call between two HPD peers in which each relay permitted only the other relay |
+| The test suite's TURN server | In process, in the test suite | A relay-only `WebRtcAudioCall` with no `typ host` in either SDP, audio both ways, and every packet the relay saw coming from the other relay |
+
+Not verified: Chrome through either server, an ICE restart over a relay, and any TURN server other than these two. Docker Desktop on macOS puts NAT between the host and its containers, which breaks TURN permissions; see [TURN And Relay](/guides/turn-and-relay).
+
+## .NET
+
+Every package targets `net10.0` and `net11.0`.
+
+| Target | What ran | Result |
+| --- | --- | --- |
+| `net10.0` | The full test suite on macOS arm64 | Passed |
+| `net11.0` | The full test suite on macOS arm64 | Passed |
+| `net11.0` | The real-coturn tests on Linux arm64 (.NET 11.0.100, Ubuntu 26.04 container) | Passed |
+
+The Linux container had no .NET 10 runtime, so `net10.0` did not run on Linux. The test suite covers the call, the endpoint over HTTP, the committed contract, and the layers below.
+
+## Operating Systems
+
+| Platform | What ran | Result |
+| --- | --- | --- |
+| macOS arm64 | The full test suite, the Chrome runs, and the Native AOT smoke app | Passed |
+| Linux arm64 | The real-coturn tests, and Native AOT publish of an earlier smoke app, in a container | Passed |
+| macOS x64 | Nothing | Not verified |
+| Linux x64 | Nothing | Not verified |
+| Windows | Nothing | Not verified |
+
+## Native AOT
+
+Every package is marked `IsAotCompatible`.
+
+| Target | What ran | Result |
+| --- | --- | --- |
+| `osx-arm64` | The repository's AOT smoke app: a full `WebRtcAudioCall` over loopback, with a frame carried, the endpoint JSON round-tripped, and the bundled libopus loaded | Published and ran with 0 IL warnings |
+| `osx-arm64` | A minimal app with `MapWebRtcAudioCalls` and `MapOpenApi` | Published with 0 warnings; served the OpenAPI document and a typed refusal |
+| `linux-arm64` | An earlier version of the smoke app, covering the layers below `WebRtcAudioCall`, published in a Linux container | Published and ran |
+| `osx-x64`, `linux-x64`, `win-x64` | Nothing | Not verified |
+
+A full call and the bundled libopus under Native AOT are verified only on `osx-arm64`. See [Native AOT](/guides/native-aot).
+
+## Bundled libopus
+
+`HPD-Audio.Codecs.Opus.Native` carries libopus 1.5.2 for five runtime identifiers.
+
+| Runtime identifier | File | Loading verified |
+| --- | --- | --- |
+| `osx-arm64` | `libopus.dylib` | Yes: the test suite, the Native AOT smoke app, an app consuming the package, and the Chrome runs loaded `libopus 1.5.2` |
+| `osx-x64` | `libopus.dylib` | Not verified |
+| `linux-x64` | `libopus.so` | Not verified |
+| `linux-arm64` | `libopus.so` | Not verified |
+| `win-x64` | `opus.dll` | Not verified |
+
+On any other platform the defaults offer PCMU alone. See [Native libopus](/reference/native-libopus).
+
+## Related
+
+- [Native AOT](/guides/native-aot): publishing, and the AOT results in detail.
+- [TURN And Relay](/guides/turn-and-relay): running coturn and relay-only calls.
+- [Native libopus](/reference/native-libopus): the bundled builds and how they are found.
+- [Packages](/reference/): target frameworks and dependencies.

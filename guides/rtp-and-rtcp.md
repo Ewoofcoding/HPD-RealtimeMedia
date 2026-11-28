@@ -1,0 +1,409 @@
+# RTP And RTCP
+
+This guide reads and writes RTP and RTCP packets with HPD-RealtimeMedia's packet packages, tracks
+reception statistics, and builds feedback, congestion-control, and retransmission messages. It is
+for media engineers building their own media path, tools, or tests.
+
+## When To Use This
+
+`WebRtcAudioCall` already writes and reads every RTP and RTCP packet of a call;
+[Realtime Networking](/concepts/realtime-networking) describes what it sends. Use these packages
+directly when you run your own media path, inspect captured packets, or test another stack.
+
+| Package | Namespace | What it provides | Used by `WebRtcAudioCall` |
+| --- | --- | --- | --- |
+| `HPD-Media.Rtp` | `HPD.Media.Rtp` | RTP reader and writer, header extensions, CSRCs, a reorderer | Reader and writer |
+| `HPD-Media.Rtcp` | `HPD.Media.Rtcp` | SR, RR, and SDES reader and writer; compound packets; `RtcpReceptionReporter` | Writers, SR and RR readers, compound reader, reporter |
+| `HPD-Media.Rtp.Audio` | `HPD.Media.Rtp.Audio` | Payload type maps, an audio packetizer and depacketizer | `RtpAudioFormatMap` only |
+| `HPD-Media.Rtcp.Feedback` | `HPD.Media.Rtcp.Feedback` | Generic NACK, PLI, FIR, REMB, and raw feedback packets | No |
+| `HPD-Media.Rtcp.Twcc` | `HPD.Media.Rtcp.Twcc` | Transport-wide congestion control feedback | No |
+| `HPD-Media.Rtp.Repair` | `HPD.Media.Rtp.Repair` | RTX payloads and NACK-driven repair requests | No |
+
+`HPD-RealtimeMedia` references the first three. Add the others to use them:
+
+```bash
+dotnet add package HPD-Media.Rtcp.Feedback
+dotnet add package HPD-Media.Rtcp.Twcc
+dotnet add package HPD-Media.Rtp.Repair
+```
+
+Every reader and writer returns a status instead of throwing and works on spans and memory you own.
+The span-based RTP and RTCP readers and writers do not allocate; their tests check this.
+
+## Read And Write RTP
+
+`RtpPacketWriter.TryWrite` writes an `RtpPacket` into your buffer. `RtpPacketReader.TryParse`
+returns an `RtpPacketView`, a `ref struct` whose header fields are copied out and whose payload,
+CSRCs, and extension data point into your bytes:
+
+```csharp
+using HPD.Media.Rtp;
+
+// One one-byte header extension element: ID 1, two data bytes (length field 1), padded to 4 bytes.
+byte[] extension = [0x11, 0xAB, 0xCD, 0x00];
+byte[] payload = [0xDE, 0xAD, 0xBE, 0xEF];
+uint[] csrcs = [0xCAFE0001];
+
+var packet = new RtpPacket
+{
+    Header = new RtpHeader
+    {
+        PayloadType = 111,
+        Marker = true,
+        SequenceNumber = 0x1234,
+        Timestamp = 0x01020304,
+        Ssrc = 0xA1A2A3A4,
+        CsrcCount = 1,
+        ExtensionProfile = RtpHeaderExtensionEnumerator.OneByteHeaderProfile
+    },
+    Csrcs = csrcs,
+    ExtensionData = extension,
+    Payload = payload,
+    ArrivalTime = DateTimeOffset.UtcNow
+};
+
+Span<byte> buffer = stackalloc byte[1200];
+RtpPacketStatus status = RtpPacketWriter.TryWrite(packet, buffer, out int length);
+Console.WriteLine($"write: {status}, {length} bytes");
+
+status = RtpPacketReader.TryParse(buffer[..length], out RtpPacketView view);
+Console.WriteLine($"parse: {status}, PT {view.Header.PayloadType}, seq {view.Header.SequenceNumber}, ts {view.Header.Timestamp}, marker {view.Header.Marker}");
+
+RtpCsrcEnumerator contributors = view.GetCsrcs();
+while (contributors.MoveNext())
+{
+    Console.WriteLine($"CSRC {contributors.Current:X8}");
+}
+
+RtpHeaderExtensionEnumerator elements = view.GetHeaderExtensions();
+while (elements.MoveNext())
+{
+    Console.WriteLine($"extension {elements.Current.Id}: {Convert.ToHexString(elements.Current.Data)}");
+}
+
+Console.WriteLine($"payload {Convert.ToHexString(view.Payload)}");
+```
+
+It prints:
+
+```text:no-line-numbers
+write: Success, 28 bytes
+parse: Success, PT 111, seq 4660, ts 16909060, marker True
+CSRC CAFE0001
+extension 1: ABCD
+payload DEADBEEF
+```
+
+What the reader and writer do with each part of the header:
+
+| Part | Reader | Writer |
+| --- | --- | --- |
+| Version | Anything but 2 returns `UnsupportedVersion`. | Always 2. |
+| Padding | Removes it from `Payload`; `Header.Padding` is true. | Refuses `Padding = true` with `InvalidPacket`. |
+| CSRCs | `GetCsrcs()` enumerates them. | `Header.CsrcCount` must equal `Csrcs.Length` (at most 15). |
+| Extension | `ExtensionData` holds the raw block. `GetHeaderExtensions()` enumerates elements only for the one-byte profile `0xBEDE`; for any other profile it yields nothing. | Writes the block when `ExtensionProfile` is non-zero. The data must be a multiple of 4 bytes, a `0xBEDE` block must be well formed, and data without a profile is refused. |
+
+A malformed extension block returns `MalformedExtension` from either side. `DestinationTooSmall`
+means the buffer cannot hold the packet. The writer also has an overload that takes a header and
+spans (the [SRTP](/guides/srtp) guide uses it) and a `Write` overload for an `IBufferWriter<byte>`,
+which throws on an invalid packet.
+
+### Reorder Packets
+
+`RtpPacketReorderer` orders retained packets for one SSRC and reports gaps as loss events. It holds
+up to `capacity` packets (64 by default) and declares a missing packet lost once the newest packet
+is more than `maxReorderDistance` (8 by default) past it. `TryPush` adds a packet; `TryReadAvailable` drains ordered
+`RtpPacketEvent` values, each of kind `Packet` or `Loss`, to an `IRtpPacketEventSink`, and
+`ReadAsync` reads them one at a time. `WebRtcAudioCall` does not use it.
+
+## Read And Write RTCP
+
+`RtcpPacketWriter` writes Sender Reports, Receiver Reports, and SDES packets. Write them one after
+another into the same buffer to build a compound packet. `RtcpPacketReader.TryReadCompound` checks
+the whole compound packet's structure first, then enumerates its packets for you to parse by type:
+
+```csharp
+using System.Text;
+using HPD.Media.Rtcp;
+
+const uint localSsrc = 0x01020304;
+const uint remoteSsrc = 0xA1A2A3A4;
+byte[] buffer = new byte[1200];
+
+// A compound packet: a Sender Report with one report block, then SDES with a CNAME.
+var senderReport = new RtcpSenderReport
+{
+    SenderSsrc = localSsrc,
+    NtpTimestamp = 0xE8D4A51000000000,
+    RtpTimestamp = 48_000,
+    SenderPacketCount = 50,
+    SenderOctetCount = 8_000,
+    Reports = new[]
+    {
+        new RtcpReceptionReportBlock
+        {
+            Ssrc = remoteSsrc,
+            FractionLost = 0,
+            CumulativePacketsLost = 0,
+            ExtendedHighestSequenceNumberReceived = 0x1234,
+            InterarrivalJitter = 5,
+            LastSenderReport = 0,
+            DelaySinceLastSenderReport = 0
+        }
+    }
+};
+RtcpPacketWriter.TryWriteSenderReport(senderReport, buffer, out int length);
+
+var sourceDescription = new RtcpSourceDescription
+{
+    Chunks = new[]
+    {
+        new RtcpSdesChunk
+        {
+            Ssrc = localSsrc,
+            Items = new[] { new RtcpSdesItem { Type = 1, Utf8Value = Encoding.UTF8.GetBytes("a1b2c3d4") } }
+        }
+    }
+};
+RtcpPacketWriter.TryWriteSourceDescription(sourceDescription, buffer.AsSpan(length), out int sdesLength);
+length += sdesLength;
+
+// Reading: check the compound structure, then parse each packet by type.
+if (RtcpPacketReader.TryReadCompound(buffer.AsSpan(0, length), out RtcpCompoundPacketEnumerator packets) != RtcpPacketStatus.Success)
+{
+    return;
+}
+
+var blocks = new RtcpReceptionReportBlock[31];
+while (packets.MoveNext())
+{
+    RtcpPacketView packet = packets.Current;
+    switch (packet.PacketType)
+    {
+        case RtcpPacketType.SenderReport
+            when RtcpPacketReader.TryParseSenderReport(packet.Packet, blocks, out RtcpSenderReport sr) == RtcpPacketStatus.Success:
+            Console.WriteLine($"SR from {sr.SenderSsrc:X8}: {sr.SenderPacketCount} packets, {sr.Reports.Length} block(s)");
+            break;
+        case RtcpPacketType.ReceiverReport
+            when RtcpPacketReader.TryParseReceiverReport(packet.Packet, blocks, out RtcpReceiverReport rr) == RtcpPacketStatus.Success:
+            Console.WriteLine($"RR from {rr.ReporterSsrc:X8}: {rr.Reports.Length} block(s)");
+            break;
+        case RtcpPacketType.SourceDescription
+            when RtcpPacketReader.TryReadSourceDescription(packet.Packet, out RtcpSdesChunkEnumerator chunks) == RtcpPacketStatus.Success:
+            while (chunks.MoveNext())
+            {
+                RtcpSdesItemEnumerator items = chunks.Current.GetItems();
+                while (items.MoveNext())
+                {
+                    Console.WriteLine($"SDES {chunks.Current.Ssrc:X8} item {items.Current.Type}: {Encoding.UTF8.GetString(items.Current.Utf8Value)}");
+                }
+            }
+            break;
+        default:
+            Console.WriteLine($"RTCP packet type {(byte)packet.PacketType}, {packet.Packet.Length} bytes, not parsed");
+            break;
+    }
+}
+```
+
+It prints:
+
+```text:no-line-numbers
+SR from 01020304: 50 packets, 1 block(s)
+SDES 01020304 item 1: a1b2c3d4
+```
+
+Notes on the RTCP types:
+
+- `RtcpPacketType` names `SenderReport` (200), `ReceiverReport` (201), `SourceDescription` (202),
+  `TransportFeedback` (205), and `PayloadFeedback` (206). BYE (203) and APP (204) have no reader
+  or writer; the compound enumerator still yields them with their type byte, as the `default`
+  branch shows.
+- A Sender Report carries at most 31 report blocks. `TryParseSenderReport` without a block buffer
+  reads only the sender information.
+- Padding is accepted only on the last packet of a compound packet. A truncated or malformed
+  compound packet returns `MalformedCompoundPacket`.
+
+## Track Reception With RtcpReceptionReporter
+
+`RtcpReceptionReporter` keeps the statistics behind a report block for one remote source: loss,
+the extended highest sequence number, interarrival jitter, and the echo of the source's last Sender
+Report:
+
+```csharp
+using HPD.Media.Rtcp;
+
+const uint localSsrc = 0xAABBCCDD;
+const uint remoteSsrc = 0x01020304;
+var reporter = new RtcpReceptionReporter();
+
+// Feed it each authenticated RTP packet: SSRC, sequence number, RTP timestamp, and the
+// arrival time in the same clock (here 8000 Hz). Sequence 12 never arrives.
+reporter.OnRtpPacket(remoteSsrc, sequenceNumber: 10, rtpTimestamp: 1_000, arrivalTimestampInRtpClock: 1_000);
+reporter.OnRtpPacket(remoteSsrc, sequenceNumber: 11, rtpTimestamp: 1_160, arrivalTimestampInRtpClock: 1_170);
+reporter.OnRtpPacket(remoteSsrc, sequenceNumber: 13, rtpTimestamp: 1_480, arrivalTimestampInRtpClock: 1_530);
+
+// Give it the peer's Sender Reports, so the block can echo LSR and DLSR.
+DateTimeOffset srReceivedAt = DateTimeOffset.UtcNow;
+reporter.OnSenderReport(new RtcpSenderReport
+{
+    SenderSsrc = remoteSsrc,
+    NtpTimestamp = 0xE8D4A51012340000,
+    RtpTimestamp = 1_480,
+    SenderPacketCount = 4,
+    SenderOctetCount = 640
+}, srReceivedAt);
+
+var blocks = new RtcpReceptionReportBlock[1];
+if (reporter.TryCreateReceiverReport(localSsrc, remoteSsrc, srReceivedAt.AddMilliseconds(250), blocks, out RtcpReceiverReport report))
+{
+    RtcpReceptionReportBlock block = report.Reports.Span[0];
+    Console.WriteLine($"fraction lost {block.FractionLost}/256, cumulative {block.CumulativePacketsLost}, " +
+        $"highest {block.ExtendedHighestSequenceNumberReceived}, jitter {block.InterarrivalJitter}, " +
+        $"LSR {block.LastSenderReport:X8}, DLSR {block.DelaySinceLastSenderReport}");
+
+    Span<byte> buffer = stackalloc byte[64];
+    RtcpPacketStatus status = RtcpPacketWriter.TryWriteReceiverReport(report, buffer, out int length);
+    Console.WriteLine($"RR: {status}, {length} bytes");
+}
+```
+
+It prints:
+
+```text:no-line-numbers
+fraction lost 64/256, cumulative 1, highest 13, jitter 3, LSR A5101234, DLSR 16384
+RR: Success, 32 bytes
+```
+
+How it counts:
+
+- It follows the first SSRC it sees and ignores packets and Sender Reports from any other.
+- A repeated packet counts once, and a packet more than 64 behind the newest is ignored. A late
+  packet that fills a recent gap counts as received.
+- Fraction lost covers the interval since the previous report; the cumulative count clamps to the
+  24-bit range of the report block (RFC 3550 appendix A.3).
+- Jitter follows RFC 3550 in RTP timestamp units, so arrival times must use the stream's clock.
+- `DelaySinceLastSenderReport` is in 1/65536 seconds: 16384 is the 250 ms in the sample.
+
+`TryCreateReceiverReport` returns false until a packet from `remoteSsrc` has arrived. To report
+while sending, put the block in `RtcpSenderReport.Reports` instead. `WebRtcAudioCall` does this,
+and starts a new reporter when the remote SSRC changes.
+
+## Feedback, Congestion Control, And Repair
+
+This sample asks for three lost packets with a Generic NACK, expands it back into sequence numbers
+on the sender's side, and round-trips transport-wide congestion control feedback:
+
+```csharp
+using HPD.Media.Rtcp;
+using HPD.Media.Rtcp.Feedback;
+using HPD.Media.Rtcp.Twcc;
+using HPD.Media.Rtp.Repair;
+
+const uint localSsrc = 0x01020304;
+const uint mediaSsrc = 0x05060708;
+byte[] buffer = new byte[1200];
+
+// Generic NACK: sequence numbers 100, 101, and 103 are missing.
+RtpRepairRequest[] missing =
+[
+    new() { MediaSsrc = mediaSsrc, SequenceNumber = 100 },
+    new() { MediaSsrc = mediaSsrc, SequenceNumber = 101 },
+    new() { MediaSsrc = mediaSsrc, SequenceNumber = 103 }
+];
+var entries = new RtcpNackEntry[4];
+RtpRepairRequestWriter.TryWriteNackEntries(mediaSsrc, missing, entries, out int entryCount);
+var nack = new RtcpNackPacket { SenderSsrc = localSsrc, MediaSsrc = mediaSsrc, Entries = entries.AsMemory(0, entryCount) };
+RtcpFeedbackPacketWriter.TryWriteGenericNack(nack, buffer, out int nackLength);
+Console.WriteLine($"NACK entries: {entryCount}, {nackLength} bytes");
+
+// The media sender parses it and expands the entries back into sequence numbers.
+var parsedEntries = new RtcpNackEntry[16];
+RtcpFeedbackPacketReader.TryParseGenericNack(buffer.AsSpan(0, nackLength), parsedEntries, out RtcpNackPacket received);
+RtpRepairRequestReader.TryWriteRequests(received, new PrintingSink());
+
+// Transport-wide congestion control feedback from arrival observations (250 us units),
+// sorted by transport-wide sequence number. Sequence 2 never arrived.
+RtcpTwccReceivedPacket[] arrivals =
+[
+    new() { SequenceNumber = 1, ArrivalTime250Microseconds = 40_000 },
+    new() { SequenceNumber = 3, ArrivalTime250Microseconds = 40_160 },
+    new() { SequenceNumber = 4, ArrivalTime250Microseconds = 40_240 }
+];
+var statuses = new RtcpTwccPacketStatus[16];
+RtcpTwccFeedbackBuilder.TryBuild(localSsrc, mediaSsrc, feedbackPacketCount: 0, arrivals, statuses, out RtcpTwccFeedbackPacket feedback);
+RtcpTwccPacketWriter.TryWrite(feedback, buffer, out int twccLength);
+
+var parsedStatuses = new RtcpTwccPacketStatus[16];
+RtcpTwccPacketReader.TryParse(buffer.AsSpan(0, twccLength), parsedStatuses, out RtcpTwccFeedbackPacket parsed);
+foreach (RtcpTwccPacketStatus status in parsed.PacketStatuses.Span)
+{
+    Console.WriteLine($"TWCC {status.Symbol} {status.Delta250Microseconds}");
+}
+
+sealed class PrintingSink : IRtpRepairRequestSink
+{
+    public bool TryWrite(in RtpRepairRequest request)
+    {
+        Console.WriteLine($"retransmit {request.MediaSsrc:X8} sequence {request.SequenceNumber}");
+        return true;
+    }
+}
+```
+
+It prints:
+
+```text:no-line-numbers
+NACK entries: 1, 16 bytes
+retransmit 05060708 sequence 100
+retransmit 05060708 sequence 101
+retransmit 05060708 sequence 103
+TWCC SmallDelta 64
+TWCC NotReceived 0
+TWCC SmallDelta 160
+TWCC SmallDelta 80
+```
+
+The three missing packets fit one NACK entry: a packet ID and a bitmask of the 16 that follow. The
+first TWCC delta is measured from the reference time, which is in 64 ms units.
+
+| Message | Writer and reader | Package |
+| --- | --- | --- |
+| Generic NACK (RFC 4585) | `TryWriteGenericNack`, `TryParseGenericNack` | `HPD-Media.Rtcp.Feedback` |
+| Picture Loss Indication (RFC 4585) | `TryWritePictureLossIndication`, `TryParsePictureLossIndication` | `HPD-Media.Rtcp.Feedback` |
+| Full Intra Request | `TryWriteFullIntraRequest`, `TryParseFullIntraRequest` | `HPD-Media.Rtcp.Feedback` |
+| REMB | `TryWriteReceiverEstimatedMaximumBitrate`, `TryParseReceiverEstimatedMaximumBitrate` | `HPD-Media.Rtcp.Feedback` |
+| Any transport or payload feedback | `RtcpFeedbackPacketWriter.TryWrite`, `RtcpFeedbackPacketReader.TryParse` | `HPD-Media.Rtcp.Feedback` |
+| Transport-wide congestion control feedback | `RtcpTwccPacketWriter`, `RtcpTwccPacketReader`, `RtcpTwccFeedbackBuilder` | `HPD-Media.Rtcp.Twcc` |
+| RTX packets (RFC 4588) | `RtpRtxPacketizer.TryPacketize`, `RtpRtxRepairer.TryRepair`, `RtpRtxPayload` | `HPD-Media.Rtp.Repair` |
+| NACK to and from repair requests | `RtpRepairRequestWriter`, `RtpRepairRequestReader` | `HPD-Media.Rtp.Repair` |
+
+The TWCC package does not read transport-wide sequence numbers from RTP header extensions; you
+pass them in. `WebRtcAudioCall` declares no `a=rtcp-fb` and references none of these three packages.
+
+## What Is Verified
+
+- In Chrome, through `WebRtcAudioCall`: Chrome built its remote statistics from the call's Sender
+  Reports and report blocks, and the call read Chrome's, under both SRTP profiles. That covers the
+  RTP writer and reader, the SR and RR writers and readers, and `RtcpReceptionReporter`.
+- The Native AOT smoke test round-trips RTP, RTCP, and feedback packets in a published binary.
+- The feedback, TWCC, and repair packages are tested with hand-built packets and round trips. They
+  were not part of the Chrome runs.
+
+## Pitfalls
+
+- **`InvalidPacket` from `RtpPacketWriter`.** `Header.CsrcCount` does not match `Csrcs`, or
+  `Header.Padding` is true.
+- **No header extensions from `GetHeaderExtensions()`.** The packet uses a profile other than
+  `0xBEDE`, such as two-byte extensions. Read `ExtensionData` yourself.
+- **Views that outlive the buffer.** `RtpPacketView`, `RtcpPacketView`, and the enumerators point
+  into your bytes. Copy what you keep before reusing the buffer.
+- **Jitter in the wrong units.** `arrivalTimestampInRtpClock` must tick at the stream's clock rate,
+  48000 for Opus and 8000 for G.711.
+
+## Next
+
+- [SRTP](/guides/srtp): protecting the packets before they leave.
+- [Realtime Networking](/concepts/realtime-networking): what a call sends and what its numbers mean.
+- [Call Quality](/guides/call-quality): reading a running call's RTCP numbers.
+- [Standards](/reference/standards): the RFCs these packages implement.

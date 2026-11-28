@@ -1,0 +1,189 @@
+# Network Scenarios
+
+This guide tells you what network setup each deployment needs for a browser call to connect, on the server and in the browser. It is for anyone moving a call off a single development machine.
+
+## When To Use This
+
+Read this before you deploy, or when a call that works on your machine fails elsewhere with `ice_failed`. Find your scenario in the matrix, then apply the settings from its section.
+
+| Scenario | HPD needs | Browser `iceServers` |
+| --- | --- | --- |
+| Browser and server on the same machine | Nothing | None |
+| Same LAN | `AdvertisedAddress` set to the LAN address, or `BindAddress` | None |
+| Server with a public IP on its interface | `AdvertisedAddress` or `BindAddress` set to the public IP | None |
+| Cloud VM with a private and a public address | `AdvertisedAddress` set to the public IP | None |
+| Server behind a home router | TURN in `IceServers` | STUN or TURN |
+| Strict or symmetric NAT, UDP blocked | TURN in `IceServers`, optionally `IcePolicy = IceGatheringPolicy.RelayOnly` | TURN; over TCP or TLS where UDP is blocked |
+| Server in a container | `AdvertisedAddress` on the host network, or TURN | None, or STUN with TURN |
+| Caller on a mobile or VPN network | What the server's own network needs | STUN; TURN if the network blocks UDP |
+
+::: warning STUN does not help the server
+`WebRtcAudioCall` gathers a host candidate and, when `IceServers` has a `turn:` entry, a relay candidate. A `stun:` entry in `IceServers` gathers no server-reflexive candidate, so it does nothing for the server. Behind NAT, use `AdvertisedAddress` or TURN.
+:::
+
+All the samples below use these namespaces:
+
+```csharp
+using System.Net;
+using HPD.Audio.WebRTC;
+using HPD.Media.WebRTC;
+using HPD.RealtimeMedia;
+```
+
+## How The Server Picks Its Address
+
+Each call binds one UDP socket to `BindAddress` (default `IPAddress.Any`) and advertises one host candidate. The candidate carries `AdvertisedAddress` if you set it, and the bound address otherwise. When that address is the wildcard `IPAddress.Any`, the call advertises `127.0.0.1` instead.
+
+So with the defaults, the server tells the browser to reach it at `127.0.0.1`. That works only when the browser runs on the same machine. Every other scenario sets an address or uses TURN. `AdvertisedAddress` must be in the same address family as `BindAddress`, IPv4 by default.
+
+The browser's side is learned without configuration in most cases. Chrome signals its host candidate as an mDNS `.local` name, which HPD ignores. When the browser's connectivity check reaches the server's advertised address, HPD learns the browser's real address from that check, as a peer-reflexive candidate. See [Connecting](/concepts/connecting) for the full ICE picture.
+
+## Browser And Server On The Same Machine
+
+The defaults work. The host candidate is `127.0.0.1`, and the browser reaches it directly.
+
+```csharp
+WebRtcAudioCallOptions options = WebRtcAudioCallDefaults.Options;
+```
+
+The browser needs no `iceServers`.
+
+## Same LAN
+
+Advertise the server's LAN address. The browser on another machine sends its checks there, and HPD learns the browser's address from them.
+
+```csharp
+WebRtcAudioCallOptions options = WebRtcAudioCallDefaults.Options with
+{
+    AdvertisedAddress = IPAddress.Parse("192.168.1.20")
+};
+```
+
+Setting `BindAddress = IPAddress.Parse("192.168.1.20")` instead binds the socket to that interface only, and the host candidate carries the same address. The browser needs no `iceServers`.
+
+## Server With A Public IP
+
+When the public address is on the machine's own interface, advertise it, or bind to it.
+
+```csharp
+WebRtcAudioCallOptions options = WebRtcAudioCallDefaults.Options with
+{
+    AdvertisedAddress = IPAddress.Parse("203.0.113.7")
+};
+```
+
+Your firewall must let inbound UDP reach the call's port. See [Which Ports Does A Call Use](#which-ports-does-a-call-use).
+
+## Server Behind NAT
+
+### Cloud VM With A Private And A Public Address
+
+The machine's interface has only the private address, so you cannot bind to the public one. Keep `BindAddress` as `IPAddress.Any` and advertise the public address:
+
+```csharp
+WebRtcAudioCallOptions options = WebRtcAudioCallDefaults.Options with
+{
+    AdvertisedAddress = IPAddress.Parse("203.0.113.7")
+};
+```
+
+This works when the provider forwards every UDP port on the public address to the VM, and the security rules allow inbound UDP. The browser needs no `iceServers`.
+
+### Home Router
+
+A router forwards only the ports you configure, and the call's port changes with every call, so a port forward cannot cover it. Use a TURN server that both sides can reach:
+
+```csharp
+WebRtcAudioCallOptions options = WebRtcAudioCallDefaults.Options with
+{
+    IceServers = new[]
+    {
+        new IceServerOptions { Uri = new Uri("turn:turn.example.com:3478"), Username = "u", Credential = "p" }
+    }
+};
+```
+
+Give the browser a STUN or TURN server too:
+
+```ts
+import { RealtimeAudioCall } from '@hpd/realtime-media-client';
+
+const call = await RealtimeAudioCall.connect({
+  endpoint: '/offer',
+  iceServers: [{ urls: 'stun:stun.example.com:3478' }],
+});
+```
+
+The relay only forwards traffic from addresses the server has permitted, and the server permits each remote candidate the browser signals. Chrome's mDNS host candidate is ignored, so the browser must signal a server-reflexive or relay candidate, and that takes an entry in its `iceServers`. [TURN And Relay](/guides/turn-and-relay) covers running a TURN server.
+
+## Strict NAT, Symmetric NAT, And Blocked UDP
+
+When neither side can reach the other directly, the call goes through TURN. To force it, and to keep the server's host address out of the SDP, add `IcePolicy = IceGatheringPolicy.RelayOnly`:
+
+```csharp
+WebRtcAudioCallOptions options = WebRtcAudioCallDefaults.Options with
+{
+    IceServers = new[]
+    {
+        new IceServerOptions { Uri = new Uri("turn:turn.example.com:3478"), Username = "u", Credential = "p" }
+    },
+    IcePolicy = IceGatheringPolicy.RelayOnly
+};
+```
+
+Every relay candidate is written with `raddr 0.0.0.0 rport 0`, so it does not reveal the host behind it. With relay-only, the SDP also leaves out the host candidate and carries the relay candidate alone. The call answers nothing that arrives directly. The tests verify that a relay-only call connects through a TURN server and that its SDP has no `typ host` candidate.
+
+The browser needs a TURN server in `iceServers`, for the same permission reason as above. The server's TURN client speaks UDP only. If the browser's network blocks UDP, give the browser a TURN server it reaches over TCP or TLS; the relay then reaches the server over UDP. Chrome in relay mode against a TURN server has not been verified.
+
+## Server In A Container
+
+Inside a container, the socket binds to the container's address, and the call's port is chosen per call, so a fixed port mapping cannot publish it. Run the container on the host's network and advertise the host's address, as in the LAN or public IP sections, or use TURN as for a home router.
+
+Docker Desktop on macOS puts NAT between the host and its containers. The relay tests ran with every peer and the TURN server inside one Docker network for that reason. A Chrome on the macOS host calling a server inside Docker Desktop has not been verified. See [Containers](/guides/containers).
+
+## Caller On A Mobile Or VPN Network
+
+The server's settings follow from its own network, from the sections above. When the server is publicly reachable, a caller behind a carrier NAT needs nothing more: its checks reach the server, and HPD learns its address from them.
+
+Give the browser a STUN server so it signals a usable address, and a TURN server if the VPN or network blocks UDP. A caller who changes networks mid-call drops the path; the client's reconnect policy restarts ICE on the same call. ICE restart over a relay has not been verified.
+
+## Which Ports Does A Call Use
+
+Each call binds one UDP socket to `BindAddress` with port 0, so the operating system picks an ephemeral port per call. No option pins the port or a port range. ICE checks, DTLS, RTP, RTCP, and TURN traffic all use that one socket. Open inbound UDP on your OS's ephemeral range, or use TURN. See [Firewalls And Ports](/guides/firewalls-and-ports).
+
+## Options
+
+| Option | Type | Default | Effect |
+| --- | --- | --- | --- |
+| `BindAddress` | `IPAddress` | `IPAddress.Any` | The local address the call's UDP socket binds to, on an ephemeral port. |
+| `AdvertisedAddress` | `IPAddress?` | `null` | The address in the host candidate. Null uses the bound address, and `127.0.0.1` when that is the wildcard. |
+| `IceServers` | `ReadOnlyMemory<IceServerOptions>` | empty | TURN servers for the relay candidate. The first `turn:` entry that allocates is used; one relay per call. |
+| `IcePolicy` | `IceGatheringPolicy` | `All` | `All`, `HostOnly`, or `RelayOnly`. `RelayOnly` hides the host candidate. |
+| `GatheringTimeout` | `TimeSpan` | 5 seconds | How long gathering may take before the description is written without the rest. |
+
+`IceServerOptions` takes `Uri`, `Username`, `Credential`, and optionally `Realm` and `Nonce`. TURN uses long-term credentials over UDP and relays media as ChannelData. Write the URI as `turn:host:port`; the port defaults to 3478. `turns:` URIs and TURN over TCP or TLS are not supported, and a TURN entry without a username and credential allocates nothing.
+
+## Pitfalls
+
+### Advertising A Private Address To A Remote Caller
+
+A caller outside your network cannot reach `10.x`, `172.16.x`, or `192.168.x` addresses, or the `127.0.0.1` the defaults advertise. Its checks go nowhere and the call fails with `ice_failed`. Advertise the address the caller can reach, or use TURN. Look for `typ host` in the server's answer SDP to see what it advertised.
+
+### Chrome's mDNS Candidates Are Ignored
+
+Chrome hides its host address behind a `.local` name. HPD does not resolve it, and `HandleCandidatesAsync` skips any candidate it cannot use while applying the rest of the batch. This is fine whenever the browser's checks reach the server, because HPD learns the browser's address from them. It is not fine through a relay, where nothing is learned that way: the browser then needs `iceServers`.
+
+### Relay-Only Without A Working TURN Server
+
+With `RelayOnly` and no TURN server that allocates, the call gathers no candidate and fails at creation with `IceFailed`. Check the URI, the credentials, and that the server reaches the TURN server over UDP.
+
+### UDP Blocked Entirely On The Server
+
+The server's TURN client uses UDP only, and TURN over TCP or TLS is not available. A server with no outbound UDP at all cannot make calls.
+
+## Next
+
+- [TURN And Relay](/guides/turn-and-relay): run a TURN server and set up relay-only calls.
+- [Firewalls And Ports](/guides/firewalls-and-ports): the UDP traffic a call sends and what to open.
+- [Connecting](/concepts/connecting): how ICE, candidates, STUN, and TURN fit together.
+- [Containers](/guides/containers): Docker and Kubernetes networking for calls.

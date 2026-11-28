@@ -1,0 +1,199 @@
+# Restart And Recovery
+
+This guide shows how a call survives a network change: an ICE restart on the same call, and replacing a call the server has lost. It is for app developers who want calls to recover without hanging up.
+
+## When To Use This
+
+Read this when callers switch networks mid-call, or calls drop and should come back without user action. The browser client restarts on its own; your work is choosing its policy and handling what the app sees. There are two kinds of recovery:
+
+| Recovery | When | Server side | DTLS |
+| --- | --- | --- | --- |
+| ICE restart | The server still has the call | `RenegotiateAsync` on the same `WebRtcAudioCall` | Kept |
+| Replacing the call | The server has lost the call (`unknown_call`) | A new `WebRtcAudioCall` under the same `pc_id` | New session |
+
+The browser always starts recovery. HPD cannot start an ICE restart as the offering side: `RenegotiateAsync` answers a peer's offer, and nothing creates a restart offer.
+
+## How An ICE Restart Works
+
+The browser calls `pc.restartIce()` and posts the new offer, which carries new ICE credentials, with the call's `pc_id`. The endpoint passes an offer for a live call without `restart_pc` to `RenegotiateAsync` on that call (see [How The Endpoint Routes A POST](/reference/signaling-api#how-the-endpoint-routes-a-post)).
+
+`RenegotiateAsync` compares the offer's ICE username fragment with the current one. When it differs, the call:
+
+1. Calls `ReplacePathAsync` on the running media session, which runs the ICE agent's `RestartAsync` with the new remote credentials.
+2. Waits until the restart has begun, because only then do the rotated local credentials exist.
+3. Writes the answer with the rotated credentials and returns it. The endpoint sends it back with the same `pc_id`.
+
+Media keeps flowing on the old path while the new one connects. The session then switches paths without a new DTLS handshake: the DTLS association and SRTP keys carry on. If the new path fails, the call stays on the old one, which works while its ICE consent holds.
+
+```text:no-line-numbers
+Browser              Endpoint           WebRtcAudioCall      Media session
+  |                     |                     |                    |
+  | restartIce()        |                     |                    |
+  | POST /offer ------->|                     |                    |
+  | (new ufrag, pc_id)  |-- RenegotiateAsync->|                    |
+  |                     |                     |-- ReplacePathAsync>|
+  |                     |                     |   (RestartAsync,   |
+  |                     |                     |   credentials      |
+  |                     |                     |   rotated)         |
+  |                     |<----- answer -------|                    |
+  |<-- 200 answer ------|                     |                    |
+  |    (same pc_id)     |                     |                    |
+  |                                                                |
+  |============ audio continues on the old path ==================>|
+  |------------ checks with the new credentials ------------------>|
+  |                                          new path connects:    |
+  |                                          switch, dispose old   |
+  |============ audio on the new path, same DTLS and SRTP ========>|
+```
+
+During the restart the server call's `State` moves to `Connecting`, then back to `Connected`, whether or not the new path connected.
+
+### What The Handler Sees
+
+A restart does not end the call or the handler. `InboundAudio` keeps producing frames and `OutboundAudio` keeps sending, so a handler written like the [failure-handling handler](/reference/failure-reasons#handle-failures-on-the-server) needs no changes:
+
+```csharp
+using HPD.Audio.WebRTC;
+using HPD.RealtimeMedia;
+
+await using var calls = new WebRtcAudioCallEndpoint(WebRtcAudioCallDefaults.Options, async call =>
+{
+    try
+    {
+        await call.WaitForConnectedAsync();
+    }
+    catch (WebRtcAudioCallException exception)
+    {
+        Console.WriteLine($"Not connected: {exception.Reason}");
+        return;
+    }
+
+    // ICE restarts happen while this loop runs; frames keep arriving.
+    while (await call.InboundAudio!.ReadAsync() is { HasFrame: true } read)
+    {
+        call.OutboundAudio!.TryWrite(read.Frame);
+    }
+
+    // The call ended: it failed, it closed, or a restart_pc offer replaced it.
+    Console.WriteLine(call.Failure is { } reason ? $"Failed: {reason}" : "Ended");
+});
+```
+
+### With Your Own Signaling
+
+Without `WebRtcAudioCallEndpoint`, pass a later offer for the same call to `RenegotiateAsync` and send back the answer it returns:
+
+```csharp
+using HPD.Audio.WebRTC;
+
+static async Task<string?> AnswerLaterOfferAsync(WebRtcAudioCall call, string offerSdp)
+{
+    try
+    {
+        return await call.RenegotiateAsync(offerSdp);
+    }
+    catch (WebRtcAudioCallException exception) when (
+        exception.Reason is WebRtcAudioCallFailure.RenegotiationRejected or WebRtcAudioCallFailure.InvalidState)
+    {
+        // The call keeps running as before.
+        Console.WriteLine($"Refused: {exception.Reason} ({exception.Message})");
+        return null;
+    }
+}
+```
+
+An offer whose ICE credentials are unchanged applies its other changes to the running call without a restart.
+
+## Refused Renegotiations
+
+| Reason | HTTP status | Cause |
+| --- | --- | --- |
+| `invalid_state` | 409 | The call has not connected yet. A restart needs a connected call. |
+| `renegotiation_rejected` | 400 | The offer changes the sending codec. The message reads `The offer changes the sending codec, which needs a new call.` |
+| `offer_rejected` | 400 | The offer could not be applied, or carries no ICE credentials. |
+| `no_common_codec` | 400 | The offer has no codec in `Codecs`. |
+
+The codec check runs after a restart in the same offer has begun, so an offer that both restarts ICE and changes the codec is refused with the restart already under way. To change the codec, start a new call. See [Codecs](/guides/codecs).
+
+## Replacing A Lost Call
+
+The server removes a call when its handler returns, it fails, or it closes. A later offer with that `pc_id` gets `unknown_call` (404). A server call fails with `ice_failed` when ICE consent expires: it shows `Disconnected` after about 8 seconds without a consent response and `Failed` after about 16 seconds, the ICE agent's defaults.
+
+To recover, post an offer from a new `RTCPeerConnection` with `restart_pc: true` and the same `pc_id`. The endpoint ends the old call if it still has it, and its handler sees the call close. Then it answers a new call under that `pc_id`, and the handler runs again for the new call. The new peer connection means a new DTLS session.
+
+```json
+{"sdp": "v=0\r\n", "type": "offer", "pc_id": "pc_0123456789abcdef", "restart_pc": true}
+```
+
+## In The Browser Client
+
+`@hpd/realtime-media-client` restarts ICE for you. Tune the policy with `reconnect`:
+
+```ts
+import { RealtimeAudioCall, RealtimeMediaError } from '@hpd/realtime-media-client';
+
+const call = await RealtimeAudioCall.connect({
+  endpoint: '/offer',
+  reconnect: { attempts: 5, delayMs: 250, disconnectedGraceMs: 1000 },
+});
+
+call.on('state', state => console.log('call', state));
+call.on('error', error => console.warn('recovery step failed', error.reason, error.status));
+
+// Restart at once when the browser reports it is back online.
+window.addEventListener('online', async () => {
+  try {
+    await call.restart();
+  } catch (error) {
+    if (error instanceof RealtimeMediaError) {
+      console.warn(error.reason, error.message);
+    }
+  }
+});
+```
+
+### The Reconnect Policy
+
+When the peer connection reports `disconnected`, the client shows `disconnected` and waits `disconnectedGraceMs`. If the connection has not come back by then, it counts as a drop. A `failed` connection counts as a drop at once, with no grace period.
+
+For each drop, the client shows `connecting` and makes up to `attempts` restarts. Before attempt *n* (counting from 0) it waits `delayMs * 2^n`: 500, 1000, then 2000 ms with the defaults. Each attempt calls `restartIce()` and posts the new offer with the same `pc_id`. A refused attempt goes to the `error` event and the next attempt follows. When the connection reaches `connected`, the attempt count resets. When every attempt is used up, the state becomes `failed`.
+
+### When The Server Lost The Call
+
+If a restart gets `unknown_call`, the client does not report it. It creates a new peer connection, shows `connecting`, and posts a fresh offer with `restart_pc: true` and the same `pc_id`. The microphone stream carries over; the remote audio arrives as a new track, and the `track` event fires again.
+
+### restart()
+
+`restart()` runs the same restart once, immediately, with the same `pc_id`. It does not change `state` itself; the state follows the peer connection. A refusal rejects the returned promise instead of going to the `error` event, except `unknown_call`, which triggers the replacement above. On a closed call it throws `invalid_state`.
+
+## Options
+
+| Option | Type | Default | Effect |
+| --- | --- | --- | --- |
+| `reconnect` | `ReconnectPolicy` or `false` | enabled | `false` turns off automatic restarts. |
+| `reconnect.attempts` | `number` | 3 | Restarts per drop before the call shows `failed`. |
+| `reconnect.delayMs` | `number` | 500 | Wait before the first attempt, doubled for each later one. |
+| `reconnect.disconnectedGraceMs` | `number` | 2000 | How long `disconnected` may last before it counts as a drop. |
+
+## What Was Verified
+
+- An ICE restart driven by Chrome, through `restart()` with the same `pc_id`, was verified in Chrome: the browser's credentials and candidate pair changed, HPD followed to the new address, and no packets were lost across the restart.
+- Automatic recovery and the `restart_pc` replacement were tested against a fake peer connection and server only. Recovery after a real network failure has not been verified in Chrome.
+- ICE restart over a TURN relay has not been verified.
+
+## Pitfalls
+
+### Recovery Takes Too Long
+
+The server fails a call after about 16 seconds without ICE consent and removes it. A restart that arrives later gets `unknown_call`, and the client replaces the call: the handler ends and runs again for a new call. Keep `disconnectedGraceMs` plus the restart delays well under that if you want the same call to survive.
+
+### The Handler Thinks A Replaced Call Is The Same Call
+
+After `restart_pc`, the old `WebRtcAudioCall` is closed and its handler's read loop finishes. The new call gets a new handler invocation. Keep per-call state in the handler, not keyed only by `pc_id`, or reset it when a new call starts under the same id.
+
+## Next
+
+- [Signaling API](/reference/signaling-api): the `POST` bodies for a renegotiation and for `restart_pc`.
+- [Failure Reasons](/reference/failure-reasons): `invalid_state`, `renegotiation_rejected`, and `unknown_call` in full.
+- [Network Scenarios](/guides/network-scenarios): what each network needs so a call connects in the first place.
+- [TypeScript Client API](/reference/typescript-client-api): `RealtimeAudioCall`, `ReconnectPolicy`, and the events.

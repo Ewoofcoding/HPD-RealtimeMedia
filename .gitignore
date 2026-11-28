@@ -1,0 +1,9 @@
+node_modules/
+dist/
+.pnpm-store/
+.vitepress/.temp/
+.vitepress/cache/
+.vitepress/dist/
+.site-cache/
+.site-dist/
+.DS_Store

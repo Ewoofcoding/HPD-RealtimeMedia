@@ -1,0 +1,99 @@
+# Troubleshooting
+
+Find your symptom below for its likely causes and fixes. This page is for anyone whose first call from a browser does not work.
+
+On the server, `WebRtcAudioCall.State` and `WebRtcAudioCall.Failure` say where a call is and why it failed. In Chrome, open `chrome://webrtc-internals` in another tab before you call: it shows the offer and answer, the ICE candidate pairs, the codec, and packet counts. [Debugging A Call](/guides/debugging-a-call) covers both.
+
+## The Browser Asks For The Microphone And Nothing Else Happens
+
+- **The offer was refused.** Open DevTools, then the Network tab, and find `POST /offer`. A status other than 200 carries a problem body with a `reason`. See [POST /offer Returns 400](#post-offer-returns-400) below.
+- **The script stopped.** Check the DevTools console. `getUserMedia` rejects with `NotAllowedError` when the microphone is blocked; allow it from the site settings next to the address bar.
+- **The page is not a secure origin.** Chrome offers `navigator.mediaDevices` only to secure origins. `http://localhost` counts as one; `http://192.168.1.20` does not. Use `localhost` on the same machine, or serve the page over HTTPS.
+- **The call is still connecting.** If `POST /offer` returned 200, see [The Call Never Connects](#the-call-never-connects).
+
+## POST /offer Returns 400
+
+The server refused the request. The body is a problem whose `reason` says why:
+
+```json
+{"type": "urn:hpd:realtime-media:offer_rejected", "title": "offer rejected", "status": 400, "detail": "Refused.", "reason": "offer_rejected"}
+```
+
+| Reason | HTTP status | Likely cause and fix |
+| --- | --- | --- |
+| `invalid_request` | 400 | The body is empty, not JSON, or lacks `sdp`. Send `Content-Type: application/json` and a body of `{sdp, type, pc_id}`. |
+| `offer_rejected` | 400 | `type` is not `offer`, or the SDP could not be parsed or answered. Send `pc.localDescription.sdp` after `setLocalDescription`. |
+| `no_common_codec` | 400 | The offer has no audio section with a codec the server accepts. Check that the page added an audio track, and that `Codecs` in your options lists a codec the browser offers. |
+| `renegotiation_rejected` | 400 | A later offer asked for something a running call cannot change, such as the sending codec. |
+| `unknown_call` | 404 | `pc_id` names a call the server does not have, for example after a server restart. Send `pc_id: null` for a new call, or `restart_pc: true` to replace a lost one under the same id. |
+| `busy` | 409 | The endpoint takes one call at a time (`WebRtcAudioCallEndpointOptions.SingleCall`) and one is running. |
+| `invalid_state` | 409 | The request does not fit the call's current state, for example a renegotiation before the call connected. |
+| `ice_failed` | 500 | The server gathered no local ICE candidate. With `IceGatheringPolicy.RelayOnly`, check the TURN server. |
+| `dtls_failed` | 500 | The DTLS-SRTP handshake or the certificate fingerprint check failed. |
+
+`ice_failed` and `dtls_failed` usually happen after the answer is sent. Then `POST /offer` returns 200, `WaitForConnectedAsync` throws a `WebRtcAudioCallException` with that `Reason`, and `call.Failure` holds it. [Failure Reasons](/reference/failure-reasons) has more causes and fixes.
+
+## The Call Never Connects
+
+`POST /offer` returned 200, but Chrome's connection state stays `connecting` and then turns `failed`. On the server, `WaitForConnectedAsync` throws with `ice_failed`.
+
+The browser could not reach the address the server advertised in its one host candidate:
+
+- `BindAddress` is `IPAddress.Any` by default, on a UDP port the operating system picks for each call.
+- The candidate carries `AdvertisedAddress` when it is set. When it is null and the bind address is a wildcard, the candidate carries `127.0.0.1`.
+
+Chrome hides its own host candidates behind mDNS names. The server learns the browser's address from the browser's connectivity checks instead, as a peer-reflexive candidate. Those checks have to reach the advertised address first.
+
+- **The macOS firewall.** The first run of a new app can ask "Do you want the application to accept incoming network connections?". Until you click **Allow**, the browser's checks never reach the call's UDP port. If you missed the prompt, allow the app under System Settings, Network, Firewall, Options.
+- **The advertised address.** In `chrome://webrtc-internals`, open the remote description and find the `a=candidate` line. The browser must be able to reach its address. `127.0.0.1` works only when Chrome runs on the same machine; otherwise set `AdvertisedAddress` to an address the browser can reach.
+- **VPNs and virtual adapters.** When you set `AdvertisedAddress` from code that picks "the first LAN address", it can pick a VPN tunnel or a virtual network adapter. Set the address by hand.
+- **Containers.** Inside a container, the server's own address is the container's. Advertise an address the browser can reach. See [Network Scenarios](/guides/network-scenarios).
+- **Firewalls.** A firewall that blocks inbound UDP to the server blocks the call.
+- **Different networks.** A browser on another network needs a public address, STUN, or TURN.
+
+## Connected But Silent
+
+Chrome shows `connected` and the server's call is `Connected`, but you hear nothing.
+
+- **The page does not play the remote audio.** Chrome plays remote WebRTC audio only through a media element. Attach the remote stream to an `<audio autoplay>` element in `ontrack`. Start the call from a click, so Chrome allows playback.
+- **Nothing reaches the server.** Check `call.ReceivedRtpPackets` on the server, and `outbound-rtp` `packetsSent` in `chrome://webrtc-internals`. A muted or wrong input device sends silence. Pick the device in Chrome's site settings.
+- **Nothing comes back.** Check `inbound-rtp` `packetsReceived` in `chrome://webrtc-internals`. Frames written to `OutboundAudio` before the call connects are dropped, not queued, so write after `WaitForConnectedAsync`. `OutboundAudio` is null when the negotiated direction does not send.
+
+## Opus Is Not Offered
+
+`chrome://webrtc-internals` shows PCMU as the codec instead of Opus, and `WebRtcAudioCallDefaults.OpusVersion` is null.
+
+`WebRtcAudioCallDefaults.Codecs` lists Opus, then PCMU, when libopus loads, and PCMU alone when it does not. The packages bundle libopus 1.5.2 for `osx-arm64`, `osx-x64`, `linux-x64`, `linux-arm64`, and `win-x64`. On any other platform the defaults fall back to PCMU. The call still works; G.711 carries 8 kHz audio.
+
+To use another libopus build, load it with `LibOpusOptions.LibraryPath` and fall back to the defaults when it does not load:
+
+```csharp
+using HPD.Audio.Codecs.Opus;
+using HPD.Audio.WebRTC;
+using HPD.RealtimeMedia;
+
+LibOpusCodecProviderFactory.TryCreate(new LibOpusOptions { LibraryPath = "/path/to/libopus" }, out LibOpusCodecProviderFactory? opus, out string? error);
+WebRtcAudioCallOptions options = WebRtcAudioCallDefaults.Options with
+{
+    Codecs = opus is null ? WebRtcAudioCallDefaults.Codecs : [WebRtcAudioCodec.Opus(new OpusCodecFactory(opus)), WebRtcAudioCodec.Pcmu()]
+};
+Console.WriteLine(opus?.Version ?? $"libopus unavailable ({error}); offering PCMU only.");
+```
+
+With the defaults, print `WebRtcAudioCallDefaults.OpusVersion` at startup to see which libopus loaded, such as `libopus 1.5.2`.
+
+## Port Already In Use
+
+`dotnet run` stops with an error that the address is already in use. That is the HTTP port, not the call's media port: another process, often an earlier run of the same app, holds it. Stop that process, or run on another port:
+
+```bash
+dotnet run --urls http://localhost:5199
+```
+
+Calls do not need fixed UDP ports. Each call binds a port the operating system picks.
+
+## Next
+
+- [Failure Reasons](/reference/failure-reasons): every reason, its HTTP status, and its fixes.
+- [Network Scenarios](/guides/network-scenarios): what the same machine, a LAN, other networks, and containers each need.
+- [Debugging A Call](/guides/debugging-a-call): server call state, `chrome://webrtc-internals`, and RTCP numbers in depth.

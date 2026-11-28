@@ -1,0 +1,264 @@
+# SRTP
+
+This guide uses the SRTP layer directly: choosing a protection profile, keying it from DTLS or
+from keys you hold, and protecting and unprotecting RTP and RTCP packets. It is for media engineers
+building their own media path on HPD-RealtimeMedia's packages.
+
+## When To Use This
+
+`WebRtcAudioCall` runs SRTP for you. It derives keys from its DTLS handshake with
+`WebRtcSrtpKeySchedule` and protects every packet with `AesCmSha1SrtpPacketProtectorFactoryBuilder`,
+using the default `SrtpPacketProtectionOptions`. [Securing](/concepts/securing) explains what that
+protects.
+
+Use the layer directly when you carry media over your own transport, drive
+[`WebRtcAudioMediaSession`](/guides/media-session) with your own handshake, or need to protect
+packets in tests and tools. The types live in two packages, both referenced by `HPD-RealtimeMedia`:
+
+| Package | Namespace | Types |
+| --- | --- | --- |
+| `HPD-Media.Transport` | `HPD.Media.Transport` | `SrtpProtectionProfile`, `SrtpProtectionMaterial`, `IPacketProtectorFactory`, `IPacketProtector`, `PacketProtectionStatus`, `ISrtpKeySchedule` |
+| `HPD-Media.Srtp` | `HPD.Media.Srtp` | `AesCmSha1SrtpPacketProtectorFactoryBuilder`, `SrtpPacketProtectionOptions` |
+
+`WebRtcSrtpKeySchedule` is in `HPD-Media.WebRTC` (`HPD.Media.WebRTC`).
+
+## Protection Profiles
+
+`AesCmSha1SrtpPacketProtectorFactoryBuilder` supports three profiles, despite its name:
+
+| Profile | `SrtpProtectionProfile` | Master key | Master salt | Bytes added to RTP | Bytes added to RTCP |
+| --- | --- | --- | --- | --- | --- |
+| `AES_CM_128_HMAC_SHA1_80` (RFC 3711) | `Aes128CmHmacSha1_80` | 16 | 14 | 10 (tag) | 14 (index, tag) |
+| `AES_CM_128_HMAC_SHA1_32` (RFC 3711) | `Aes128CmHmacSha1_32` | 16 | 14 | 4 (tag) | 14 (index, 80-bit tag) |
+| `AEAD_AES_128_GCM` (RFC 7714) | `AeadAes128Gcm` | 16 | 12 | 16 (tag) | 20 (tag, index) |
+
+The 32-bit profile shortens only the SRTP tag; SRTCP keeps the 80-bit tag, as RFC 5764 section
+4.1.2 specifies. An MKI, when allowed, adds its own length. No AES-256 profile is supported.
+
+## Supply Keys Directly
+
+An `SrtpProtectionMaterial` holds one master key and salt for each direction. Each peer sends with
+its own key and receives with the other's, so the two peers' materials mirror each other. The
+factory makes one protector per purpose (`Rtp` or `Rtcp`), direction, and SSRC:
+
+```csharp
+using System.Security.Cryptography;
+using HPD.Media.Rtcp;
+using HPD.Media.Rtp;
+using HPD.Media.Srtp;
+using HPD.Media.Transport;
+
+// AES_CM_128_HMAC_SHA1_80 takes a 16-byte master key and a 14-byte master salt per direction.
+byte[] aliceKey = RandomNumberGenerator.GetBytes(16);
+byte[] aliceSalt = RandomNumberGenerator.GetBytes(14);
+byte[] bobKey = RandomNumberGenerator.GetBytes(16);
+byte[] bobSalt = RandomNumberGenerator.GetBytes(14);
+
+var builder = new AesCmSha1SrtpPacketProtectorFactoryBuilder();
+var options = new SrtpPacketProtectionOptions(); // 64-packet replay window, no MKI.
+
+// Each side sends with its own key and receives with the other side's.
+IPacketProtectorFactory alice = builder.Create(new SrtpProtectionMaterial
+{
+    Profile = SrtpProtectionProfile.Aes128CmHmacSha1_80,
+    OutboundMasterKey = aliceKey,
+    OutboundMasterSalt = aliceSalt,
+    InboundMasterKey = bobKey,
+    InboundMasterSalt = bobSalt
+}, options);
+IPacketProtectorFactory bob = builder.Create(new SrtpProtectionMaterial
+{
+    Profile = SrtpProtectionProfile.Aes128CmHmacSha1_80,
+    OutboundMasterKey = bobKey,
+    OutboundMasterSalt = bobSalt,
+    InboundMasterKey = aliceKey,
+    InboundMasterSalt = aliceSalt
+}, options);
+
+const uint aliceSsrc = 0x11223344;
+IPacketProtector aliceRtpOut = alice.Create(PacketProtectionPurpose.Rtp, PacketDirection.Outbound, aliceSsrc);
+IPacketProtector bobRtpIn = bob.Create(PacketProtectionPurpose.Rtp, PacketDirection.Inbound, aliceSsrc);
+
+// Write a plain RTP packet, leaving room after it for the authentication tag.
+byte[] payload = [0x01, 0x02, 0x03, 0x04];
+byte[] packet = new byte[1200];
+RtpPacketWriter.TryWrite(
+    new RtpHeader { PayloadType = 111, SequenceNumber = 1, Timestamp = 960, Ssrc = aliceSsrc },
+    csrcs: [],
+    payload,
+    extensionData: [],
+    packet.AsSpan(0, packet.Length - aliceRtpOut.MaximumExpansionBytes),
+    out int plainLength);
+
+PacketProtectionStatus status = aliceRtpOut.Protect(packet, plainLength, out int protectedLength);
+Console.WriteLine($"protect: {status}, {plainLength} -> {protectedLength} bytes");
+
+byte[] received = packet[..protectedLength]; // What crosses the network.
+byte[] replay = received.ToArray();
+status = bobRtpIn.Unprotect(received, received.Length, out int unprotectedLength);
+RtpPacketReader.TryParse(received.AsSpan(0, unprotectedLength), out RtpPacketView view);
+Console.WriteLine($"unprotect: {status}, sequence {view.Header.SequenceNumber}, payload {Convert.ToHexString(view.Payload)}");
+
+status = bobRtpIn.Unprotect(replay, replay.Length, out _);
+Console.WriteLine($"same packet again: {status}");
+
+// SRTCP: a protector per sender SSRC and direction, created with the Rtcp purpose.
+IPacketProtector aliceRtcpOut = alice.Create(PacketProtectionPurpose.Rtcp, PacketDirection.Outbound, aliceSsrc);
+IPacketProtector bobRtcpIn = bob.Create(PacketProtectionPurpose.Rtcp, PacketDirection.Inbound, aliceSsrc);
+byte[] rtcp = new byte[256];
+RtcpPacketWriter.TryWriteReceiverReport(
+    new RtcpReceiverReport { ReporterSsrc = aliceSsrc, Reports = Array.Empty<RtcpReceptionReportBlock>() },
+    rtcp,
+    out int rtcpLength);
+status = aliceRtcpOut.Protect(rtcp, rtcpLength, out int srtcpLength);
+Console.WriteLine($"protect RTCP: {status}, {rtcpLength} -> {srtcpLength} bytes");
+status = bobRtcpIn.Unprotect(rtcp, srtcpLength, out rtcpLength);
+Console.WriteLine($"unprotect RTCP: {status}, {rtcpLength} bytes");
+```
+
+It prints:
+
+```text:no-line-numbers
+protect: Success, 16 -> 26 bytes
+unprotect: Success, sequence 1, payload 01020304
+same packet again: ReplayRejected
+protect RTCP: Success, 8 -> 22 bytes
+unprotect RTCP: Success, 8 bytes
+```
+
+`Protect` and `Unprotect` work in place. `Protect` needs `MaximumExpansionBytes` of free space
+after the packet in the same span; `outputLength` is the protected length. `Unprotect` returns the
+plain length, with the tag (and SRTCP index) stripped. A protector keeps per-stream state: the
+rollover counter and the replay window for RTP, the SRTCP index for RTCP. Keep one for the life of
+each stream. After warm-up, neither call allocates.
+
+## Derive Keys From DTLS
+
+In WebRTC, the keys come from the DTLS handshake. `WebRtcSrtpKeySchedule.Derive` takes the
+`SecureHandshakeResult` any `ISecureHandshake` returns and exports RFC 5764 keying material with
+the label `EXTRACTOR-dtls_srtp` and no context. The output is the client key, the server key, the
+client salt, then the server salt; the negotiated `LocalRole` decides which pair is outbound.
+
+This method runs the BouncyCastle handshake on a datagram path you already have, checks the peer's
+certificate against the fingerprint from its SDP, and returns a factory:
+
+```csharp
+using System.Security.Cryptography.X509Certificates;
+using HPD.Media.Dtls.BouncyCastle;
+using HPD.Media.Srtp;
+using HPD.Media.Transport;
+using HPD.Media.WebRTC;
+
+public static class SrtpKeying
+{
+    public static async Task<IPacketProtectorFactory> SecureAsync(
+        IDatagramPath path,
+        X509Certificate2 certificate,
+        DtlsRole role,
+        ReadOnlyMemory<byte> remoteSha256Fingerprint,
+        CancellationToken cancellationToken)
+    {
+        var handshake = new BouncyCastleDtlsSrtpHandshake();
+        SecureHandshakeResult result = await handshake.HandshakeAsync(
+            path,
+            new LocalCertificate { Certificate = certificate },
+            new SecureHandshakeOptions
+            {
+                PreferredLocalRole = role,
+                SrtpProfiles = new[] { SrtpProtectionProfile.AeadAes128Gcm, SrtpProtectionProfile.Aes128CmHmacSha1_80 }
+            },
+            cancellationToken);
+
+        // The handshake does not chain-validate the peer certificate: check it against the SDP fingerprint.
+        PeerIdentityVerificationResult identity = new CertificateFingerprintPeerIdentityVerifier().Verify(
+            result.PeerProof,
+            new ExpectedPeerIdentity
+            {
+                FingerprintAlgorithm = CertificateFingerprintAlgorithm.Sha256,
+                Fingerprint = remoteSha256Fingerprint
+            });
+        if (!identity.IsVerified)
+        {
+            throw new InvalidOperationException(identity.FailureReason);
+        }
+
+        // RFC 5764 key export, split into outbound and inbound keys by the negotiated role.
+        SrtpProtectionMaterial material = new WebRtcSrtpKeySchedule().Derive(result);
+        return new AesCmSha1SrtpPacketProtectorFactoryBuilder().Create(material, new SrtpPacketProtectionOptions());
+    }
+}
+```
+
+`result.NegotiatedSrtpProfile` is the profile the DTLS server chose from the client's offer.
+`Derive` throws `NotSupportedException` for a profile it does not know and
+`InvalidOperationException` if the exporter produces nothing. To key from another source, implement
+`ISrtpKeySchedule` or build `SrtpProtectionMaterial` yourself.
+
+## Protection Results
+
+Both calls return a `PacketProtectionStatus` instead of throwing:
+
+| Status | Meaning |
+| --- | --- |
+| `Success` | The packet was protected or unprotected; `outputLength` is valid. |
+| `InvalidPacket` | Not an RTP or RTCP version 2 packet, too short, `inputLength` beyond the span, or the wrong call for the protector's direction. |
+| `DestinationTooSmall` | No room for `MaximumExpansionBytes` after the packet. |
+| `AuthenticationFailed` | The tag, or the MKI, did not match. |
+| `ReplayRejected` | A duplicate, or older than the replay window. |
+| `UnsupportedProfile` | The factory could not be built from the material and options; every protector it makes returns this. |
+| `WrongSsrc` | The packet's SSRC differs from the protector's. |
+
+`Create` never throws for bad material. A key or salt of the wrong length, an unknown profile, an
+MKI when `AllowMki` is false, or a replay window outside 1 to 64 all produce protectors that return
+`UnsupportedProfile`.
+
+## The Replay Window
+
+Each inbound protector remembers the last 64 packet indexes by default. A repeat of an accepted
+packet, or one more than the window behind the newest, is rejected before decryption. Packets
+inside the window may arrive out of order, across a sequence number rollover too. A packet counts
+as seen only once it authenticates, so a forged packet cannot block the real one.
+
+## Options
+
+`SrtpPacketProtectionOptions` applies to every protector a factory makes:
+
+| Option | Type | Default | Effect |
+| --- | --- | --- | --- |
+| `ReplayWindowSize` | `int` | `64` | Packets remembered for replay rejection. 1 to 64. |
+| `AllowMki` | `bool` | `false` | Accepts material with an MKI. The MKI sits between the authenticated portion and the tag, unauthenticated. WebRTC uses none. |
+
+## What Is Verified
+
+- **External known-answer vectors.** The AES-CM keystream against RFC 3711 Appendix B.2, key
+  derivation against Appendix B.3, and AES-GCM SRTP and SRTCP against RFC 7714 sections 16.1 and
+  17.1, protect and unprotect.
+- **libsrtp's reference packets**, the ones libsrtp (the SRTP stack in Chrome) validates itself
+  against: full RTP and SRTCP packets for `AES_CM_128_HMAC_SHA1_80`, with and without an MKI, and
+  for `AEAD_AES_128_GCM`. The 32-bit profile is checked as the 4-byte prefix of the 80-bit tag, and
+  its SRTCP against the 80-bit reference. The Native AOT smoke test repeats a libsrtp packet check
+  in a published binary.
+- **Chrome.** SRTP and SRTCP carried audio in both directions with `AES_CM_128_HMAC_SHA1_80` and
+  `AEAD_AES_128_GCM` with HPD as DTLS client, and with `AEAD_AES_128_GCM` with HPD as DTLS server.
+  Chrome built its remote statistics from HPD's SRTCP reports, and HPD authenticated Chrome's.
+  `AES_CM_128_HMAC_SHA1_32` has not been run against a browser.
+
+The AES-GCM layout with an MKI has no external vector.
+
+## Pitfalls
+
+- **`DestinationTooSmall` on every packet.** The span ends at the packet. Pass a span with
+  `MaximumExpansionBytes` free after it, as the sample does.
+- **`WrongSsrc` after a stream change.** A protector serves one SSRC. Create one per remote sender.
+- **Swapped directions.** If both peers use the same material instead of mirrored material, every
+  packet fails with `AuthenticationFailed`. With DTLS, `Derive` handles this from the role.
+- **A new protector for a running stream.** It starts with a fresh rollover counter, replay window,
+  and SRTCP index. A new outbound protector's packets can then fail at the peer, as replays or with
+  `AuthenticationFailed` after a rollover.
+
+## Next
+
+- [RTP And RTCP](/guides/rtp-and-rtcp): writing and reading the packets SRTP protects.
+- [Securing](/concepts/securing): how a call's DTLS handshake picks the profile.
+- [Media Session](/guides/media-session): running the session with your own ICE and DTLS.
+- [Standards](/reference/standards): every RFC implemented and what is not.

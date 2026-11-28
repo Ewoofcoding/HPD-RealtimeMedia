@@ -1,0 +1,459 @@
+# TypeScript Client
+
+This page covers everything in `@hpd/realtime-media-client` beyond
+[Call From The Browser](/getting-started/call-from-the-browser): every option, the call's states
+and events, trickle, recovery, stats, errors, the low-level signaling functions, and testing. It
+is for app developers who build the calling page.
+
+## Install
+
+```bash
+npm install @hpd/realtime-media-client
+```
+
+The package is ES modules only. Its entry point exports the hand-written runtime
+(`RealtimeAudioCall`, `RealtimeMediaError`, `sendSignaling`, `errorFromResponse`) and the code
+generated from the signaling contract (`sendOffer`, `sendCandidates`, `signalingPath`, and the
+models). Every export is listed in the [TypeScript Client API](/reference/typescript-client-api).
+
+## Connect
+
+`RealtimeAudioCall.connect` opens the microphone, creates the peer connection, sends the offer,
+and applies the answer:
+
+```ts
+import { RealtimeAudioCall } from '@hpd/realtime-media-client';
+
+const call = await RealtimeAudioCall.connect({
+  endpoint: '/offer',
+  iceServers: [{ urls: 'stun:stun.example.com' }],
+  reconnect: { attempts: 5, delayMs: 250 },
+});
+console.log(call.pcId, call.state);
+call.on('state', state => console.log('state', state));
+```
+
+The promise resolves once the answer is applied, usually while the state is still `connecting`.
+If anything fails before that, `connect` closes what it opened (the peer connection, and a
+microphone it opened) and rejects with a `RealtimeMediaError`.
+
+## Options
+
+`RealtimeAudioCallOptions` extends `SignalingOptions`. Every option is optional.
+
+| Option | Type | Default | Effect |
+| --- | --- | --- | --- |
+| `endpoint` | `string` | `'/offer'` | The URL that takes `POST` offers and `PATCH` candidates. |
+| `headers` | `Record<string, string>` or a function returning one, or a promise of one | none | Headers added to every request, such as authorization. A function is called once per request. |
+| `fetch` | `FetchLike` | the global `fetch` | The function that sends each request. |
+| `microphone` | `boolean`, `MediaTrackConstraints`, or `MediaStream` | `true` | `true` asks for the microphone; constraints are passed as `audio`; a stream is sent as given; `false` only receives. |
+| `iceServers` | `RTCIceServer[]` | `[]` | STUN and TURN servers for the browser's peer connection. |
+| `playback` | `boolean` or `HTMLAudioElement` | `true` | `true` plays remote audio through a hidden `<audio>` element the call creates; an element is used instead; `false` leaves playback to you. |
+| `gatheringTimeoutMs` | `number` | `1000` | How long to gather candidates into the offer before sending it. Later candidates trickle. |
+| `reconnect` | `ReconnectPolicy` or `false` | `{ attempts: 3, delayMs: 500, disconnectedGraceMs: 2000 }` | Automatic ICE restart after a drop. `false` turns it off. |
+| `reconnect.attempts` | `number` | `3` | Restarts to try per drop before the call fails. |
+| `reconnect.delayMs` | `number` | `500` | Wait before each attempt, doubled each time: 500, 1000, then 2000 ms by default. |
+| `reconnect.disconnectedGraceMs` | `number` | `2000` | How long `disconnected` may last before it counts as a drop. |
+| `createPeerConnection` | `(configuration: RTCConfiguration) => RTCPeerConnection` | `new RTCPeerConnection(configuration)` | Creates each peer connection. For tests and non-browser runtimes. |
+| `getUserMedia` | `(constraints: MediaStreamConstraints) => Promise<MediaStream>` | `navigator.mediaDevices.getUserMedia` | Opens the microphone. For tests and non-browser runtimes. |
+
+A `reconnect` object you pass is merged over the defaults, so `{ attempts: 5 }` keeps the default
+`delayMs` and `disconnectedGraceMs`.
+
+### Headers
+
+Pass a function when the value changes, such as a token that expires. It is awaited before each
+`POST` and `PATCH`:
+
+```ts
+import { RealtimeAudioCall } from '@hpd/realtime-media-client';
+
+async function currentToken(): Promise<string> {
+  return 'token-from-your-auth-code';
+}
+
+const call = await RealtimeAudioCall.connect({
+  endpoint: '/offer',
+  headers: async () => ({ Authorization: `Bearer ${await currentToken()}` }),
+});
+```
+
+Every request also carries `Content-Type: application/json` and
+`Accept: application/json, application/problem+json`. Your headers are applied after these, so a
+header with the same name replaces them.
+
+### Microphone
+
+- `true`: the call opens the microphone with `{ audio: true }` and stops its tracks on `close()`.
+- `MediaTrackConstraints`: the call opens it with `{ audio: constraints }` and stops it on
+  `close()`.
+- A `MediaStream`: the call sends its audio tracks and never stops them. You own the stream.
+- `false`: the call adds a receive-only audio transceiver and sends nothing.
+
+If no microphone API exists, or opening the microphone fails (for example, the user denies
+permission), `connect` rejects with reason `media_unavailable`.
+
+```ts
+import { RealtimeAudioCall } from '@hpd/realtime-media-client';
+
+const microphone = await navigator.mediaDevices.getUserMedia({
+  audio: { echoCancellation: true, noiseSuppression: true },
+});
+const call = await RealtimeAudioCall.connect({ microphone });
+// The call never stops this stream; stop it yourself after close().
+await call.close();
+microphone.getTracks().forEach(track => track.stop());
+```
+
+### Playback
+
+When the remote track arrives, the call sets it as the `srcObject` of an audio element and calls
+`play()`, ignoring a refusal. With `playback: true` it creates a hidden, `autoplay` element and
+appends it to `document.body`. With your own element, it uses that one. Playback is skipped when
+`playback` is `false` or no `document` exists.
+
+`close()` removes an element the call created, and clears `srcObject` on either kind. The source
+notes that Chrome feeds remote WebRTC audio into Web Audio only while a media element plays it, so
+keep an element playing if you route the stream through an `AudioContext`.
+
+## The Call Lifecycle
+
+`call.state` is a `RealtimeAudioCallState`, with the same names as the server's
+`WebRtcAudioCallState`: `new`, `connecting`, `connected`, `disconnected`, `failed`, and `closed`.
+The `state` event fires once per change; setting the same state twice fires nothing.
+
+With the default reconnect policy:
+
+```text:no-line-numbers
+              connect()               browser: connected
+  new ----------------------> connecting ------------------> connected
+                                ^    ^                          |   ^
+                  browser:      |    |                 browser: |   | browser:
+                  failed        |    | grace expires   disconn. |   | connected
+                                |    |                          v   |
+                                |    +------------------- disconnected
+                                +--- from connected or disconnected
+
+  no attempt left at a drop ---> failed
+  close() from any state ------> closed
+```
+
+### Every Transition
+
+| Trigger | New state | Notes |
+| --- | --- | --- |
+| `connect()` creates the peer connection | `connecting` | Before the offer is sent. Listeners cannot see this change, because `on` is available only after `connect` resolves; read `call.state`. |
+| The browser's `connectionState` becomes `connected` | `connected` | Resets the attempt count to `reconnect.attempts` and cancels a pending grace timer. |
+| `connectionState` becomes `disconnected` | `disconnected` | Starts the grace timer (`disconnectedGraceMs`). If the browser reports `connected` first, the timer is cancelled and nothing restarts. |
+| The grace timer expires | `connecting`, or `failed` | Starts a recovery attempt; `failed` if no attempts are left. |
+| `connectionState` becomes `failed` | `connecting`, or `failed` | Cancels the grace timer and starts a recovery attempt at once. The browser's own `failed` is not reported while attempts remain. |
+| `connectionState` becomes `new` or `connecting` | the same name | Usually no event, since the call is already `connecting`. |
+| A recovery attempt's offer is refused or cannot be sent | `failed` when none are left | Emits `error`, then starts the next attempt. |
+| `restart()` | unchanged | The browser's `connectionState` drives later changes. If the server lost the call, the replacement peer connection sets `connecting`. |
+| `close()` | `closed` | From any state. Also happens inside a `connect` that fails, before it rejects. |
+
+Changes from a peer connection the call has replaced, or after `close()`, are ignored.
+
+With `reconnect: false`, the state follows the browser's `connectionState` directly: `disconnected`
+and `failed` are reported as they are, no timer runs, and nothing restarts. A browser can move from
+`disconnected` back to `connected` on its own.
+
+A `failed` call is not closed. It still holds a microphone it opened and its audio element. Call
+`close()` to release them.
+
+## Events
+
+`on(event, handler)` subscribes and returns a function that unsubscribes. An exception thrown by a
+handler is caught and ignored, so it cannot break the call.
+
+| Event | Value | Fires when |
+| --- | --- | --- |
+| `state` | `RealtimeAudioCallState` | The state changes. Never twice in a row with the same value. |
+| `track` | `MediaStream` | A remote track arrives, after playback is attached. The stream is also in `call.remoteAudio`. A replacement peer connection fires it again. |
+| `error` | `RealtimeMediaError` | A `PATCH` with trickled candidates fails, or an automatic recovery attempt fails. Not for errors that `connect` or `restart` throw. |
+
+```ts
+import { RealtimeAudioCall } from '@hpd/realtime-media-client';
+
+const call = await RealtimeAudioCall.connect({ playback: false });
+const stopWatching = call.on('track', stream => {
+  const element = document.querySelector<HTMLAudioElement>('#remote')!;
+  element.srcObject = stream;
+  void element.play();
+});
+call.on('error', error => console.warn(error.reason, error.status, error.message));
+// later
+stopWatching();
+```
+
+Errors that are not a `RealtimeMediaError` are wrapped in one with reason `network` before they
+reach the `error` event.
+
+## Candidates And Trickle
+
+The client sends as many candidates as it can inside the offer, then trickles the rest:
+
+1. After creating the offer, it waits until ICE gathering completes or `gatheringTimeoutMs` passes,
+   whichever comes first.
+2. It reads the offer SDP. Candidates gathered up to this point are in that SDP and are never trickled.
+3. Candidates found while the offer is in flight are queued.
+4. Once the answer is applied and the `pc_id` is known, the queue goes out in one `PATCH /offer`.
+   Each later candidate is sent as it arrives. Requests are sent one at a time, in order.
+5. When gathering ends, the browser's final null candidate is sent as the end marker:
+   `{ "candidate": "", "sdp_mid": null, "sdp_mline_index": null }`.
+
+Each candidate is sent as `candidate`, `sdp_mid`, and `sdp_mline_index`. A failed `PATCH` emits
+`error`, and its candidates are not resent. Each new offer, such as an ICE restart, starts a fresh
+queue.
+
+## Restart And Recovery
+
+### Restart By Hand
+
+`restart()` restarts ICE on the same peer connection and posts a new offer with the same `pc_id`.
+It resolves once the answer is applied:
+
+```ts
+import { RealtimeAudioCall, RealtimeMediaError } from '@hpd/realtime-media-client';
+
+const call = await RealtimeAudioCall.connect();
+window.addEventListener('online', async () => {
+  try {
+    await call.restart();
+  } catch (error) {
+    if (error instanceof RealtimeMediaError) {
+      console.warn('restart refused', error.reason);
+    }
+  }
+});
+```
+
+On a closed call, `restart()` throws a `RealtimeMediaError` with reason `invalid_state` and no
+`status`. While another negotiation is running, it returns that negotiation's promise instead of
+starting a second one.
+
+### Automatic Recovery
+
+When a drop is detected (a `disconnected` state that outlasts the grace period, or `failed`), the
+client:
+
+1. Sets `connecting`, then waits `delayMs * 2^n`, where `n` counts the attempts already made for
+   this drop.
+2. Restarts ICE and posts a new offer with the same `pc_id`.
+3. If that offer is refused or cannot be sent, emits `error` and goes back to step 1 with the next
+   attempt.
+4. When no attempts are left, sets `failed` and stops.
+
+A successful offer leaves the state at `connecting` until the browser reports `connected`, which
+resets the attempt count. A drop after that gets the full number of attempts again. A drop while a
+recovery is still connecting uses the attempts that are left.
+
+### When The Server Lost The Call
+
+If the call has ended on the server, a restart's offer is refused with `unknown_call`. The client
+then starts over under the same id:
+
+1. It creates a new peer connection, adds the same microphone tracks, and closes the old one. The
+   old DTLS session ended with the server's call, so an ICE restart cannot reuse it.
+2. It sets `connecting` and posts a fresh offer with the same `pc_id` and `restart_pc: true`.
+3. The endpoint answers a new call under that id, so your server handler runs for a new call.
+
+This happens for `restart()` and for automatic recovery alike. `unknown_call` on a trickled
+candidate does not trigger it; it arrives on the `error` event. See
+[Restart And Recovery](/guides/restart-and-recovery) for the server side.
+
+## Stats
+
+`stats()` reads the peer connection's `getStats()` and returns a `RealtimeAudioCallStats`. It skips
+reports whose `kind` is not `audio`.
+
+| Field | From report type | Browser field |
+| --- | --- | --- |
+| `roundTripTime` | `remote-inbound-rtp` | `roundTripTime` |
+| `packetsLost` | `inbound-rtp` | `packetsLost` |
+| `jitter` | `inbound-rtp` | `jitter` |
+| `packetsReceived` | `inbound-rtp` | `packetsReceived` |
+| `packetsSent` | `outbound-rtp` | `packetsSent` |
+| `codec` | the `codec` report that `inbound-rtp` names in `codecId` | `mimeType`, such as `audio/opus` |
+
+Values are passed through as the browser reports them. A field the browser does not report is
+left out.
+
+```ts
+import { RealtimeAudioCall } from '@hpd/realtime-media-client';
+
+const call = await RealtimeAudioCall.connect();
+const timer = setInterval(async () => {
+  const { roundTripTime, packetsLost, jitter, codec } = await call.stats();
+  console.log({ roundTripTime, packetsLost, jitter, codec });
+}, 5000);
+call.on('state', state => {
+  if (state === 'closed') clearInterval(timer);
+});
+```
+
+See [Call Quality](/guides/call-quality) for the server's view of the same call.
+
+## Hang Up
+
+`close()` cancels a pending grace timer, closes the peer connection, stops a microphone the call
+opened, removes an audio element it created, clears `srcObject` on its element, and sets `closed`.
+Calling it again does nothing.
+
+`close()` sends nothing to the server. The server's call ends when ICE consent expires, as
+`Failed` with `ice_failed`, and its inbound audio completes. To end the server's call sooner, end
+it from your own server code.
+
+## Errors
+
+Every error the client raises is a `RealtimeMediaError` with `reason`, `status`, `problem`, and
+`message`. `reason` is the server's [failure reason](/reference/failure-reasons) from the problem
+body, or one of the client's own: `network`, `unexpected_response`, or `media_unavailable`. That
+page lists what each reason means and when the client raises it.
+
+| Where | How it reaches you |
+| --- | --- |
+| `connect()` | The promise rejects; the call is already closed. |
+| `restart()` | The promise rejects, except `unknown_call`, which the client handles. |
+| Trickled candidates | `error` event. |
+| Automatic recovery | `error` event for each failed attempt, then `failed` when none are left. |
+
+## Low-Level Signaling Functions
+
+The generated functions send one request each and throw `RealtimeMediaError` on a refusal. Use
+them with your own `RTCPeerConnection` when `RealtimeAudioCall` does not fit.
+
+| Function | Request | Success |
+| --- | --- | --- |
+| `sendOffer(options, body, signal?)` | `POST` with a `WebRtcOfferRequest` | 200; resolves to the `WebRtcOfferResponse` |
+| `sendCandidates(options, body, signal?)` | `PATCH` with a `WebRtcCandidateRequest` | 204; resolves to `undefined` |
+
+Both take the same `SignalingOptions` as `connect` (`endpoint`, `headers`, `fetch`) and default
+the endpoint to `signalingPath`, which is `'/offer'`. Any status other than the success status is
+a refusal, even another 2xx. Pass an `AbortSignal` to cancel a request; an aborted request rejects
+with the abort error as it is, not wrapped.
+
+```ts
+import { sendCandidates, sendOffer, signalingPath } from '@hpd/realtime-media-client';
+import type { SignalingOptions, WebRtcCandidate } from '@hpd/realtime-media-client';
+
+const options: SignalingOptions = { endpoint: signalingPath };
+const pc = new RTCPeerConnection();
+const microphone = await navigator.mediaDevices.getUserMedia({ audio: true });
+microphone.getAudioTracks().forEach(track => pc.addTrack(track, microphone));
+
+let pcId: string | null = null;
+let offerSent = false;
+const queued: WebRtcCandidate[] = [];
+
+async function flush(): Promise<void> {
+  if (!pcId || queued.length === 0) return;
+  await sendCandidates(options, { pc_id: pcId, candidates: queued.splice(0) });
+}
+
+pc.addEventListener('icecandidate', event => {
+  if (!offerSent) return; // still gathering: the candidate goes into the offer
+  const c = event.candidate;
+  queued.push(c
+    ? { candidate: c.candidate, sdp_mid: c.sdpMid, sdp_mline_index: c.sdpMLineIndex }
+    : { candidate: '', sdp_mid: null, sdp_mline_index: null });
+  void flush();
+});
+
+await pc.setLocalDescription(await pc.createOffer());
+await new Promise<void>(resolve => {
+  setTimeout(resolve, 1000);
+  pc.addEventListener('icegatheringstatechange', () => {
+    if (pc.iceGatheringState === 'complete') resolve();
+  });
+});
+offerSent = true;
+
+const answer = await sendOffer(
+  options,
+  { sdp: pc.localDescription!.sdp, type: 'offer', pc_id: null },
+  AbortSignal.timeout(10_000),
+);
+pcId = answer.pc_id;
+await pc.setRemoteDescription({ type: 'answer', sdp: answer.sdp });
+await flush();
+```
+
+`errorFromResponse(status, contentType, body)` is the function the client uses to turn a refusal
+into a `RealtimeMediaError`. It is pure, so you can use it with your own transport. It parses the
+body as JSON when the content type starts with `application/problem+json` or `application/json`.
+A `reason` outside the ten known names, or a body that is not a problem, gives
+`unexpected_response`:
+
+```ts
+import { errorFromResponse } from '@hpd/realtime-media-client';
+
+const error = errorFromResponse(502, 'text/html', '<html>Bad Gateway</html>');
+console.log(error.reason, error.status, error.message);
+// unexpected_response 502 The signaling request failed with HTTP 502.
+```
+
+`sendSignaling` is the shared function behind both operations. It is exported for the generated
+code; prefer `sendOffer` and `sendCandidates`.
+
+## Without A Bundler
+
+The `dist` folder is plain ES modules whose imports are relative `.js` paths, so a browser can
+load `dist/index.js` directly. Serve the folder from your server and import from its URL, as
+[Call From The Browser](/getting-started/call-from-the-browser#without-a-bundler) shows.
+
+## Test Your Own Code
+
+The options `fetch`, `createPeerConnection`, and `getUserMedia` let you run `RealtimeAudioCall`
+without a browser, against a scripted peer connection and server. The package's own tests do this
+in Node. Their fake, `test/fake-webrtc.mjs` in the client's source folder
+`typescript/hpd-realtime-media-client`, is an example to copy: `FakePeerConnection`, `FakeStream`,
+`fakeServer`, and `answeringServer`. The `test` folder is not part of the npm package.
+
+```ts
+import { RealtimeAudioCall } from '@hpd/realtime-media-client';
+import type { FetchLike } from '@hpd/realtime-media-client';
+
+// Your own scripted peer connection, such as a copy of the repository's FakePeerConnection.
+declare class FakePeerConnection {
+  constructor(configuration: RTCConfiguration);
+}
+
+const requests: { method?: string; body: unknown }[] = [];
+const fetch: FetchLike = async (_url, init) => {
+  requests.push({ method: init.method, body: JSON.parse(String(init.body)) });
+  return init.method === 'POST'
+    ? new Response(JSON.stringify({ sdp: 'v=0\r\n', type: 'answer', pc_id: 'pc_test' }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      })
+    : new Response(null, { status: 204 });
+};
+
+const call = await RealtimeAudioCall.connect({
+  fetch,
+  microphone: false,
+  gatheringTimeoutMs: 50,
+  reconnect: false,
+  createPeerConnection: configuration =>
+    new FakePeerConnection(configuration) as unknown as RTCPeerConnection,
+});
+console.log(call.pcId, requests.length); // pc_test 1
+```
+
+A fake peer connection needs the members the client uses: `addTrack`, `addTransceiver`,
+`restartIce`, `createOffer`, `setLocalDescription`, `setRemoteDescription`, `localDescription`,
+`iceGatheringState`, `connectionState`, `getStats`, `close`, and `addEventListener` and
+`removeEventListener` for the `icecandidate`, `icegatheringstatechange`, `connectionstatechange`,
+and `track` events. Dispatch those events to drive the call through its states.
+
+In Node, the client skips playback because there is no `document`. It uses the global
+`MediaStream` to check a stream passed as `microphone`, and to wrap a remote track that arrives
+without a stream. The package's tests set `globalThis.MediaStream` to their fake stream class.
+
+## Next
+
+- [TypeScript Client API](/reference/typescript-client-api): every export and signature.
+- [Restart And Recovery](/guides/restart-and-recovery): ICE restart and lost calls on both sides.
+- [Failure Reasons](/reference/failure-reasons): what each `reason` means and how to respond.
+- [Signaling API](/reference/signaling-api): the requests the client sends.

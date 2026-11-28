@@ -1,0 +1,187 @@
+# Call Options
+
+This guide lists every member of `WebRtcAudioCallOptions`, shows how to start from `WebRtcAudioCallDefaults` and change only what you need, and says when to change each option. It is for developers configuring calls for a real deployment.
+
+## When To Use This
+
+Read this when the defaults stop fitting: the browser is on another machine, you need TURN, you want G.711 only, or you want quality numbers sooner. Every call and every endpoint takes one `WebRtcAudioCallOptions` instance. `WebRtcAudioCallEndpoint` passes the same instance to every call it answers; for calls that need different options, run [several endpoints](/guides/multiple-endpoints).
+
+## Start From The Defaults
+
+`WebRtcAudioCallDefaults`, in `HPD.RealtimeMedia`, has three members:
+
+| Member | Type | Value |
+| --- | --- | --- |
+| `Options` | `WebRtcAudioCallOptions` | `Dtls = BouncyCastleDtlsSrtpHandshake.ForCalls()` and `Codecs = Codecs`. Every other option keeps its record default. |
+| `Codecs` | `IReadOnlyList<WebRtcAudioCodec>` | Opus, then PCMU, when libopus loads. PCMU alone when it does not. |
+| `OpusVersion` | `string?` | The loaded libopus version, such as `libopus 1.5.2`, or null when Opus is unavailable. |
+
+`Options` and `Codecs` build a new instance on every read. Read `Options` once and keep the result.
+
+Reading `Options` evaluates `Codecs`, which loads libopus, even if you then replace `Codecs`. The library loads once per process. To avoid loading it at all, build the options yourself, as in [G.711 Without libopus](#g-711-without-libopus).
+
+```csharp
+using HPD.Audio.WebRTC;
+using HPD.RealtimeMedia;
+
+Console.WriteLine(WebRtcAudioCallDefaults.OpusVersion ?? "Opus unavailable: offering PCMU only");
+
+WebRtcAudioCallOptions options = WebRtcAudioCallDefaults.Options; // read once, then reuse
+foreach (WebRtcAudioCodec codec in options.Codecs)
+{
+    Console.WriteLine($"{codec.RtpMap.EncodingName}/{codec.RtpMap.ClockRate}");
+}
+```
+
+On a platform with the bundled libopus this prints `libopus 1.5.2`, `opus/48000`, and `PCMU/8000`.
+
+## Change Options With `with`
+
+`WebRtcAudioCallOptions` is a record with init-only properties. A `with` expression copies it and changes the members you name. The original stays as it was, so one set of defaults can feed several variants:
+
+```csharp
+using System.Net;
+using HPD.Audio.WebRTC;
+using HPD.RealtimeMedia;
+
+WebRtcAudioCallOptions defaults = WebRtcAudioCallDefaults.Options;
+WebRtcAudioCallOptions lan = defaults with { AdvertisedAddress = IPAddress.Parse("192.168.1.20") };
+WebRtcAudioCallOptions g711 = lan with { Codecs = [WebRtcAudioCodec.Pcmu(), WebRtcAudioCodec.Pcma()] };
+```
+
+`with` copies references. Variants share the same `Dtls` factory, `Certificate`, and `InboundAudioSink` objects.
+
+## Options
+
+The defaults below are the record's own. `WebRtcAudioCallDefaults.Options` changes only `Dtls` and `Codecs`.
+
+| Option | Type | Default | Effect | In depth |
+| --- | --- | --- | --- | --- |
+| `Dtls` | `Func<DtlsRole, ISecureHandshake>` | Required, no default | Creates the DTLS-SRTP handshake once the call knows its DTLS role. | [Securing](/concepts/securing) |
+| `Codecs` | `IReadOnlyList<WebRtcAudioCodec>` | `[WebRtcAudioCodec.Pcmu()]` | The codecs to offer or accept, in preference order. At least one is required. | [Codecs](/guides/codecs) |
+| `IceServers` | `ReadOnlyMemory<IceServerOptions>` | empty | TURN servers for a relay candidate. A `stun:` entry gathers nothing on the server. | [TURN And Relay](/guides/turn-and-relay) |
+| `IcePolicy` | `IceGatheringPolicy` | `All` | Which local candidates are gathered: `All`, `HostOnly`, or `RelayOnly`. | [TURN And Relay](/guides/turn-and-relay) |
+| `BindAddress` | `IPAddress` | `IPAddress.Any` | The local address the call's UDP socket binds to, on an ephemeral port. | [Network Scenarios](/guides/network-scenarios) |
+| `AdvertisedAddress` | `IPAddress?` | `null` | The address in the host candidate. Null uses the bound address, and `127.0.0.1` when that is the wildcard. | [Network Scenarios](/guides/network-scenarios) |
+| `Certificate` | `X509Certificate2?` | `null` | The DTLS certificate. Null creates a self-signed ECDSA P-256 certificate per call. | [Securing](/concepts/securing#the-certificate) |
+| `SrtpProfiles` | `IReadOnlyList<SrtpProtectionProfile>` | `AeadAes128Gcm`, then `Aes128CmHmacSha1_80` | The SRTP profiles, in preference order. | [Securing](/concepts/securing#srtp) |
+| `RtcpInterval` | `TimeSpan` | 5 seconds | The mean interval between RTCP reports. | [Call Quality](/guides/call-quality) |
+| `InboundAudioSink` | `IAudioFrameViewSink?` | `null` | Receives decoded frames directly on the receive loop. When set, `InboundAudio` is null. | [Allocation-Free Audio](/guides/allocation-free-audio) |
+| `InboundFrameCapacity` | `int` | 50 | How many decoded frames `InboundAudio` buffers before it drops new ones. | [Audio Frames](/concepts/audio-frames#inbound-audio) |
+| `GatheringTimeout` | `TimeSpan` | 5 seconds | How long gathering local candidates may take before the description is written with what was found. | [Signaling](/concepts/signaling#what-the-answer-contains) |
+
+`IceServerOptions` and `IceGatheringPolicy` are in `HPD.Media.WebRTC`. `DtlsRole`, `ISecureHandshake`, and `SrtpProtectionProfile` are in `HPD.Media.Transport`.
+
+## Dtls
+
+`Dtls` is a factory, not a handshake. The DTLS role follows the `a=setup` attributes, so the call learns it only after both descriptions are known. It then calls the factory with `DtlsRole.Client` or `DtlsRole.Server`.
+
+`BouncyCastleDtlsSrtpHandshake.ForCalls`, in `HPD.Media.Dtls.BouncyCastle`, returns such a factory. As server, the handshake it creates keeps reading after completion, for at least the handshake timeout, to answer a retransmitted final flight from the client. As client it does not linger. `ForCalls` takes an optional `BouncyCastleDtlsOptions`:
+
+| Option | Type | Default | Effect |
+| --- | --- | --- | --- |
+| `HandshakeTimeout` | `TimeSpan` | 10 seconds | The time the whole handshake may take, including retransmissions. |
+| `MaximumDatagramSize` | `int` | 1200 | The largest DTLS datagram sent; handshake messages are fragmented to fit. At least 256. |
+| `ServerRetransmitLinger` | `TimeSpan` | zero | `ForCalls` uses this as the server linger when it is longer than `HandshakeTimeout`, and `HandshakeTimeout` otherwise. |
+
+Wrap the factory to observe or change what each call gets. This one logs the role:
+
+```csharp
+using HPD.Audio.WebRTC;
+using HPD.Media.Dtls.BouncyCastle;
+using HPD.Media.Transport;
+using HPD.RealtimeMedia;
+
+Func<DtlsRole, ISecureHandshake> forCalls = BouncyCastleDtlsSrtpHandshake.ForCalls(new BouncyCastleDtlsOptions
+{
+    HandshakeTimeout = TimeSpan.FromSeconds(15)
+});
+
+WebRtcAudioCallOptions options = WebRtcAudioCallDefaults.Options with
+{
+    Dtls = role =>
+    {
+        Console.WriteLine($"DTLS role: {role}");
+        return forCalls(role);
+    }
+};
+```
+
+A call answering a browser logs `Client`; a call offering to Chrome logs `Server`, because Chrome answers `active`. To use another DTLS implementation, return your own `ISecureHandshake`.
+
+## Certificate
+
+With `Certificate` null, each call creates its own certificate, valid for 30 days, and disposes it when the call ends. A certificate you set is used by every call made with those options, and no call disposes it. Keep it alive while calls use it. [Securing](/concepts/securing#options) has a sample.
+
+## SrtpProfiles
+
+The DTLS server picks the profile: the first in its own list that the client also offered. Your order decides only when HPD is the server, which is when HPD places the call. When HPD answers a browser, the browser picks from the profiles you allow.
+
+To allow only AES-GCM, as the repository's browser harness does on its `/gcm/offer` endpoint:
+
+```csharp
+using HPD.Audio.WebRTC;
+using HPD.Media.Transport;
+using HPD.RealtimeMedia;
+
+WebRtcAudioCallOptions gcmOnly = WebRtcAudioCallDefaults.Options with
+{
+    SrtpProfiles = [SrtpProtectionProfile.AeadAes128Gcm]
+};
+```
+
+## RtcpInterval, InboundFrameCapacity, And GatheringTimeout
+
+`RtcpInterval` is a mean; each interval is randomized around it. A shorter interval gives `RoundTripTime` sooner and sends more RTCP.
+
+`InboundFrameCapacity` sizes the queue behind `InboundAudio`. With 20 ms frames, 50 frames hold about a second. When it is full, the newest frame is dropped and counted in `DroppedRtpPackets`.
+
+`GatheringTimeout` bounds how long `AnswerAsync` and `OfferAsync` wait for local candidates. When it runs out, the description carries the candidates found so far. If there are none, the call throws `ice_failed`. A TURN allocation happens during gathering, so a slow TURN server can need more time.
+
+```csharp
+using HPD.Audio.WebRTC;
+using HPD.RealtimeMedia;
+
+WebRtcAudioCallOptions options = WebRtcAudioCallDefaults.Options with
+{
+    RtcpInterval = TimeSpan.FromSeconds(2),  // RoundTripTime arrives sooner
+    InboundFrameCapacity = 100,              // about 2 s of 20 ms frames
+    GatheringTimeout = TimeSpan.FromSeconds(2)
+};
+```
+
+## InboundAudioSink
+
+`InboundAudioSink` skips the per-frame copy and queue. The sink runs on the receive loop and sees each frame as a view valid only during `TryWrite`. Because the endpoint gives every call the same options, one sink instance receives the frames of every call.
+
+## G.711 Without libopus
+
+Build the options yourself so libopus is never loaded:
+
+```csharp
+using HPD.Audio.WebRTC;
+using HPD.Media.Dtls.BouncyCastle;
+
+var options = new WebRtcAudioCallOptions
+{
+    Dtls = BouncyCastleDtlsSrtpHandshake.ForCalls(),
+    Codecs = [WebRtcAudioCodec.Pcmu(), WebRtcAudioCodec.Pcma()]
+};
+```
+
+## Pitfalls
+
+### Opus Disappears
+
+`new WebRtcAudioCallOptions { ... }` starts from the record defaults, whose `Codecs` is PCMU alone. Start from `WebRtcAudioCallDefaults.Options` to keep Opus, or list it yourself as [Codecs](/guides/codecs) shows.
+
+### A Hand-Written Dtls Factory Does Not Linger
+
+`role => new BouncyCastleDtlsSrtpHandshake()` creates handshakes with `ServerRetransmitLinger` at zero. As server, a lost final flight can then leave the peer to time out. Use `ForCalls`, or set the linger for the server role yourself.
+
+## Next
+
+- [Network Scenarios](/guides/network-scenarios): which addressing options each network needs.
+- [Codecs](/guides/codecs): Opus settings, codec order, and another libopus.
+- [Securing](/concepts/securing): DTLS roles, certificates, and SRTP profiles.
+- [Multiple Endpoints](/guides/multiple-endpoints): several option sets side by side.
